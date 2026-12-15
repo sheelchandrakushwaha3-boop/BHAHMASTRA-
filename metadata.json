@@ -1,0 +1,6 @@
+{
+  "name": "BRAHMASTRA",
+  "description": "Indian stock market intelligence, NSE/BSE indices tracking, FII/DII cash activity, stock scans, mutual funds, and AI market assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
