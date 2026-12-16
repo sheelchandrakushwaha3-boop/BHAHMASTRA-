@@ -85,14 +85,21 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
           phone,
         }),
       });
-      const data = (await res.json()) as {
+      const rawText = await res.text();
+      let data: {
         sent?: boolean;
         deliveryMode?: 'sms' | 'preview';
         previewOtp?: string;
         clientIdHint?: string;
         smsFallbackReason?: string;
         error?: string;
-      };
+      } = {};
+      try {
+        data = JSON.parse(rawText) as typeof data;
+      } catch {
+        setError(`Server error (${res.status}). Please refresh and try again.`);
+        return;
+      }
       if (!res.ok || !data.sent) {
         setError(data.error ?? 'Could not send OTP.');
         return;
@@ -124,11 +131,18 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
           otp,
         }),
       });
-      const data = (await res.json()) as {
+      const rawText = await res.text();
+      let data: {
         session?: AuthSession;
         isNewClient?: boolean;
         error?: string;
-      };
+      } = {};
+      try {
+        data = JSON.parse(rawText) as typeof data;
+      } catch {
+        setError(`Server error (${res.status}). Please refresh and try again.`);
+        return;
+      }
       if (!res.ok || !data.session) {
         setError(data.error ?? 'OTP verification failed.');
         return;

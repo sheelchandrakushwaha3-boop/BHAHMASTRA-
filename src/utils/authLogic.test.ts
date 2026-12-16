@@ -7,9 +7,10 @@ import {
   normalizeIndianPhone,
 } from './authLogic.ts';
 
-test('normalizeIndianPhone handles +91, 0091, leading 0, spaces, and rejects invalid numbers', () => {
+test('normalizeIndianPhone handles +91, 0091, +91 0, leading 0, spaces, and rejects invalid numbers', () => {
   assert.equal(normalizeIndianPhone('9876543210'), '9876543210');
   assert.equal(normalizeIndianPhone('+91 98765-43210'), '9876543210');
+  assert.equal(normalizeIndianPhone('+91 09876543210'), '9876543210');
   assert.equal(normalizeIndianPhone('00919876543210'), '9876543210');
   assert.equal(normalizeIndianPhone('09876543210'), '9876543210');
   assert.equal(normalizeIndianPhone('1234567890'), null);

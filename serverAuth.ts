@@ -264,9 +264,17 @@ export function extractBearerToken(authHeader: string | undefined): string | und
   return authHeader.slice(7).trim() || undefined;
 }
 
+function cleanSecret(val: string | undefined): string {
+  if (!val) return '';
+  return val
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .replace(/^Bearer\s+/i, '')
+    .trim();
+}
+
 function isPlaceholderSecret(val: string | undefined): boolean {
-  if (!val) return true;
-  const trimmed = val.trim();
+  const trimmed = cleanSecret(val);
   if (!trimmed || trimmed.length < 10) return true;
   return /^(MY_|YOUR_|PLACEHOLDER|DUMMY|TEST_KEY)/i.test(trimmed);
 }
@@ -275,38 +283,58 @@ async function sendSmsOtpViaFast2Sms(
   phone: string,
   otp: string,
 ): Promise<{ sent: boolean; reason?: string }> {
-  const apiKey = process.env.FAST2SMS_API_KEY?.trim();
+  const apiKey = cleanSecret(process.env.FAST2SMS_API_KEY);
   if (!apiKey || isPlaceholderSecret(apiKey)) {
     return { sent: false, reason: 'FAST2SMS_API_KEY not configured' };
   }
-  try {
+
+  const attemptSend = async (body: Record<string, string>) => {
     const res = await fetch('https://www.fast2sms.com/dev/bulkV2', {
       method: 'POST',
       headers: {
         authorization: apiKey,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        route: 'otp',
-        variables_values: otp,
-        numbers: phone,
-      }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
-      try {
-        const errJson = (await res.json()) as { message?: string; status_code?: number };
-        if (errJson?.message) {
-          detail = `${errJson.message} (${errJson.status_code ?? res.status})`;
-        }
-      } catch {
-        // Ignore non-JSON body
-      }
-      console.error(`Fast2SMS rejected (${res.status}):`, detail);
-      return { sent: false, reason: detail };
+    if (res.ok) {
+      return { ok: true as const, status: res.status, detail: '' };
     }
-    return { sent: true };
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errJson = (await res.json()) as { message?: string; status_code?: number };
+      if (errJson?.message) {
+        detail = `${errJson.message} (${errJson.status_code ?? res.status})`;
+      }
+    } catch {
+      // Ignore non-JSON body
+    }
+    return { ok: false as const, status: res.status, detail };
+  };
+
+  try {
+    const primary = await attemptSend({
+      route: 'otp',
+      variables_values: otp,
+      numbers: phone,
+    });
+    if (primary.ok) return { sent: true };
+
+    // If Fast2SMS rejects legacy 'otp' route (400/404), try Quick SMS route ('q') as fallback
+    if (primary.status === 400 || primary.status === 404) {
+      const quick = await attemptSend({
+        route: 'q',
+        message: `Your BRAHMASTRA verification OTP is ${otp}. Valid for 5 minutes.`,
+        numbers: phone,
+      });
+      if (quick.ok) return { sent: true };
+      console.error(`Fast2SMS rejected (${quick.status}):`, quick.detail);
+      return { sent: false, reason: quick.detail };
+    }
+
+    console.error(`Fast2SMS rejected (${primary.status}):`, primary.detail);
+    return { sent: false, reason: primary.detail };
   } catch (err) {
     console.error('Fast2SMS request failed:', err instanceof Error ? err.message : 'unknown error');
     return { sent: false, reason: 'SMS gateway timeout or network error' };
@@ -314,8 +342,7 @@ async function sendSmsOtpViaFast2Sms(
 }
 
 export function hasSmsGatewayConfigured(): boolean {
-  const key = process.env.FAST2SMS_API_KEY?.trim();
-  return !isPlaceholderSecret(key);
+  return !isPlaceholderSecret(process.env.FAST2SMS_API_KEY);
 }
 
 export async function issueClientOtp(params: {
@@ -343,12 +370,12 @@ export async function issueClientOtp(params: {
 
   const now = Date.now();
   const windowHits = (otpRequestsByPhone.get(normalizedPhone) ?? []).filter((t) => now - t < 15 * 60 * 1000);
-  if (windowHits.length >= 5) {
+  if (windowHits.length >= 10) {
     return { ok: false, error: 'Too many OTP requests for this number. Try again in 15 minutes.' };
   }
   const lastHit = windowHits[windowHits.length - 1];
-  if (lastHit && now - lastHit < 15 * 1000) {
-    return { ok: false, error: 'Please wait 15 seconds before requesting another OTP.' };
+  if (lastHit && now - lastHit < 3 * 1000) {
+    return { ok: false, error: 'Please wait a moment before requesting another OTP.' };
   }
 
   let resolvedClientId: string | undefined;

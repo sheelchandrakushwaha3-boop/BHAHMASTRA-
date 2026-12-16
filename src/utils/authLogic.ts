@@ -3,6 +3,8 @@ export function normalizeIndianPhone(raw: string): string | null {
   let tenDigits = digits;
   if (digits.length === 14 && digits.startsWith('0091')) {
     tenDigits = digits.slice(4);
+  } else if (digits.length === 13 && digits.startsWith('910')) {
+    tenDigits = digits.slice(3);
   } else if (digits.length === 12 && digits.startsWith('91')) {
     tenDigits = digits.slice(2);
   } else if (digits.length === 11 && digits.startsWith('0')) {
