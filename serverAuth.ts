@@ -264,9 +264,21 @@ export function extractBearerToken(authHeader: string | undefined): string | und
   return authHeader.slice(7).trim() || undefined;
 }
 
-async function sendSmsOtpViaFast2Sms(phone: string, otp: string): Promise<boolean> {
+function isPlaceholderSecret(val: string | undefined): boolean {
+  if (!val) return true;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length < 10) return true;
+  return /^(MY_|YOUR_|PLACEHOLDER|DUMMY|TEST_KEY)/i.test(trimmed);
+}
+
+async function sendSmsOtpViaFast2Sms(
+  phone: string,
+  otp: string,
+): Promise<{ sent: boolean; reason?: string }> {
   const apiKey = process.env.FAST2SMS_API_KEY?.trim();
-  if (!apiKey) return false;
+  if (!apiKey || isPlaceholderSecret(apiKey)) {
+    return { sent: false, reason: 'FAST2SMS_API_KEY not configured' };
+  }
   try {
     const res = await fetch('https://www.fast2sms.com/dev/bulkV2', {
       method: 'POST',
@@ -281,15 +293,29 @@ async function sendSmsOtpViaFast2Sms(phone: string, otp: string): Promise<boolea
       }),
       signal: AbortSignal.timeout(8000),
     });
-    return res.ok;
-  } catch {
-    return false;
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errJson = (await res.json()) as { message?: string; status_code?: number };
+        if (errJson?.message) {
+          detail = `${errJson.message} (${errJson.status_code ?? res.status})`;
+        }
+      } catch {
+        // Ignore non-JSON body
+      }
+      console.error(`Fast2SMS rejected (${res.status}):`, detail);
+      return { sent: false, reason: detail };
+    }
+    return { sent: true };
+  } catch (err) {
+    console.error('Fast2SMS request failed:', err instanceof Error ? err.message : 'unknown error');
+    return { sent: false, reason: 'SMS gateway timeout or network error' };
   }
 }
 
 export function hasSmsGatewayConfigured(): boolean {
   const key = process.env.FAST2SMS_API_KEY?.trim();
-  return Boolean(key && key.length > 0);
+  return !isPlaceholderSecret(key);
 }
 
 export async function issueClientOtp(params: {
@@ -305,10 +331,14 @@ export async function issueClientOtp(params: {
   expiresInSeconds?: number;
   previewOtp?: string;
   clientIdHint?: string;
+  smsFallbackReason?: string;
 }> {
   const normalizedPhone = normalizeIndianPhone(params.phone);
   if (!normalizedPhone) {
-    return { ok: false, error: 'Enter a valid 10-digit Indian mobile number.' };
+    return {
+      ok: false,
+      error: 'Enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).',
+    };
   }
 
   const now = Date.now();
@@ -325,21 +355,45 @@ export async function issueClientOtp(params: {
   let resolvedName = (params.name ?? '').trim().slice(0, 60);
 
   if (params.mode === 'login') {
-    const cid = normalizeClientId(params.clientId ?? '');
-    if (!cid || cid.length < 3) {
-      return { ok: false, error: 'Enter a valid Client ID (e.g. BRH-1001).' };
+    const rawCid = (params.clientId ?? '').trim();
+    const cid = rawCid ? normalizeClientId(rawCid) : '';
+    if (rawCid && cid.length < 3) {
+      return { ok: false, error: 'Enter a valid Client ID (e.g. BRH-1001) or leave Client ID blank.' };
     }
-    const existing = params.clients.find(
-      (c) => c.clientId === cid && c.phone === normalizedPhone && c.active,
-    );
-    if (!existing) {
-      return {
-        ok: false,
-        error: 'Invalid Client ID or mobile number, or account is inactive.',
-      };
+
+    if (cid) {
+      const byCid = params.clients.find((c) => c.clientId === cid);
+      if (!byCid) {
+        return {
+          ok: false,
+          error: 'Client ID not found. Leave Client ID blank to login with Mobile Number.',
+        };
+      }
+      if (byCid.phone !== normalizedPhone) {
+        return {
+          ok: false,
+          error: 'This mobile number does not match that Client ID.',
+        };
+      }
+      if (!byCid.active) {
+        return { ok: false, error: 'This client account is currently inactive. Contact Admin.' };
+      }
+      resolvedClientId = byCid.clientId;
+      resolvedName = byCid.name;
+    } else {
+      const existingByPhone = params.clients.find((c) => c.phone === normalizedPhone);
+      if (existingByPhone) {
+        if (!existingByPhone.active) {
+          return { ok: false, error: 'This mobile number is currently inactive. Contact Admin.' };
+        }
+        resolvedClientId = existingByPhone.clientId;
+        resolvedName = existingByPhone.name;
+      } else {
+        // Auto-onboard new verified Indian mobile numbers without requiring pre-created Client ID
+        resolvedClientId = undefined;
+        resolvedName = resolvedName.length >= 2 ? resolvedName : 'Brahmastra Client';
+      }
     }
-    resolvedClientId = existing.clientId;
-    resolvedName = existing.name;
   } else {
     const existingByPhone = params.clients.find((c) => c.phone === normalizedPhone);
     if (existingByPhone) {
@@ -348,8 +402,10 @@ export async function issueClientOtp(params: {
       }
       resolvedClientId = existingByPhone.clientId;
       resolvedName = existingByPhone.name;
-    } else if (resolvedName.length < 2) {
-      return { ok: false, error: 'Enter your full name (at least 2 characters) to register.' };
+    } else if (resolvedName.length === 1) {
+      return { ok: false, error: 'Enter your full name (at least 2 characters) or leave it blank.' };
+    } else if (resolvedName.length === 0) {
+      resolvedName = 'Brahmastra Client';
     }
   }
 
@@ -359,12 +415,15 @@ export async function issueClientOtp(params: {
 
   const smsConfigured = hasSmsGatewayConfigured();
   let deliveryMode: 'sms' | 'preview' = 'preview';
+  let smsFallbackReason: string | undefined;
   if (smsConfigured) {
-    const sent = await sendSmsOtpViaFast2Sms(normalizedPhone, otp);
-    if (!sent) {
-      return { ok: false, error: 'Failed to dispatch SMS OTP. Please try again shortly.' };
+    const smsResult = await sendSmsOtpViaFast2Sms(normalizedPhone, otp);
+    if (smsResult.sent) {
+      deliveryMode = 'sms';
+    } else {
+      deliveryMode = 'preview';
+      smsFallbackReason = smsResult.reason;
     }
-    deliveryMode = 'sms';
   }
 
   const expiresAtMs = now + 5 * 60 * 1000;
@@ -392,6 +451,7 @@ export async function issueClientOtp(params: {
     expiresInSeconds: 300,
     previewOtp: deliveryMode === 'preview' ? otp : undefined,
     clientIdHint: resolvedClientId,
+    smsFallbackReason,
   };
 }
 
@@ -410,7 +470,10 @@ export function verifyClientOtp(params: {
 } {
   const normalizedPhone = normalizeIndianPhone(params.phone);
   if (!normalizedPhone) {
-    return { ok: false, error: 'Enter a valid 10-digit Indian mobile number.' };
+    return {
+      ok: false,
+      error: 'Enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).',
+    };
   }
 
   const otpClean = params.otp.replace(/\D/g, '');
@@ -427,7 +490,7 @@ export function verifyClientOtp(params: {
 
   if (params.mode === 'login') {
     const cid = normalizeClientId(params.clientId ?? '');
-    if (!cid || record.clientId !== cid) {
+    if (cid && record.clientId !== cid) {
       return { ok: false, error: 'Client ID does not match the OTP request.' };
     }
   }

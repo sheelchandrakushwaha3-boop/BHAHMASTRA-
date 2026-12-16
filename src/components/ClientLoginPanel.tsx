@@ -33,6 +33,7 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
   const [previewOtp, setPreviewOtp] = useState<string | null>(null);
   const [deliveryMode, setDeliveryMode] = useState<'sms' | 'preview' | null>(null);
   const [clientIdHint, setClientIdHint] = useState<string | null>(null);
+  const [smsFallbackReason, setSmsFallbackReason] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -65,6 +66,7 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
     setPreviewOtp(null);
     setDeliveryMode(null);
     setClientIdHint(null);
+    setSmsFallbackReason(null);
     setError(null);
   };
 
@@ -88,6 +90,7 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
         deliveryMode?: 'sms' | 'preview';
         previewOtp?: string;
         clientIdHint?: string;
+        smsFallbackReason?: string;
         error?: string;
       };
       if (!res.ok || !data.sent) {
@@ -98,6 +101,7 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
       setDeliveryMode(data.deliveryMode ?? 'preview');
       setPreviewOtp(data.previewOtp ?? null);
       setClientIdHint(data.clientIdHint ?? null);
+      setSmsFallbackReason(data.smsFallbackReason ?? null);
     } catch {
       setError('Network error while requesting OTP.');
     } finally {
@@ -176,7 +180,7 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
                 Client Verification Login
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Enter your Client ID, Mobile Number &amp; OTP to unlock live calls and Admin alerts.
+                Enter your 10-digit Indian Mobile Number (and Client ID if you have one) to receive a 6-digit OTP.
               </p>
             </div>
           </div>
@@ -199,7 +203,7 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
           }`}
         >
           <UserCheck className="w-3.5 h-3.5" />
-          <span>Client ID</span>
+          <span>Mobile / ID</span>
         </button>
 
         <button
@@ -239,21 +243,6 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
           {tab === 'login' ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label htmlFor="login-client-id" className="block text-xs font-semibold text-slate-700 mb-1">
-                  Client Login ID
-                </label>
-                <input
-                  id="login-client-id"
-                  type="text"
-                  required
-                  value={clientId}
-                  onChange={(e) => setClientId(e.target.value.toUpperCase())}
-                  placeholder="e.g. BRH-1001"
-                  className="w-full min-h-[42px] px-3 py-2 text-sm font-mono uppercase border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
-                />
-              </div>
-
-              <div>
                 <label htmlFor="login-client-phone" className="block text-xs font-semibold text-slate-700 mb-1">
                   Mobile Number
                 </label>
@@ -266,29 +255,28 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
                     required
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
-                    placeholder="10-digit mobile number"
+                    placeholder="10-digit mobile (6-9...)"
                     className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm font-mono border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
                   />
                 </div>
               </div>
+
+              <div>
+                <label htmlFor="login-client-id" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Client Login ID <span className="font-normal text-slate-400">(Optional)</span>
+                </label>
+                <input
+                  id="login-client-id"
+                  type="text"
+                  value={clientId}
+                  onChange={(e) => setClientId(e.target.value.toUpperCase())}
+                  placeholder="BRH-1001 (leave blank if new)"
+                  className="w-full min-h-[42px] px-3 py-2 text-sm font-mono uppercase border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
+                />
+              </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label htmlFor="reg-client-name" className="block text-xs font-semibold text-slate-700 mb-1">
-                  Client Full Name
-                </label>
-                <input
-                  id="reg-client-name"
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g. Rahul Sharma"
-                  className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
-                />
-              </div>
-
               <div>
                 <label htmlFor="reg-client-phone" className="block text-xs font-semibold text-slate-700 mb-1">
                   Mobile Number
@@ -302,10 +290,24 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
                     required
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
-                    placeholder="10-digit mobile number"
+                    placeholder="10-digit mobile (6-9...)"
                     className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm font-mono border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label htmlFor="reg-client-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Client Full Name <span className="font-normal text-slate-400">(Optional)</span>
+                </label>
+                <input
+                  id="reg-client-name"
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g. Rahul Sharma"
+                  className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
+                />
               </div>
             </div>
           )}
@@ -331,7 +333,7 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
         <form onSubmit={handleVerifyOtp} className="space-y-3">
           <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-900 flex items-start gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-            <div>
+            <div className="flex-1 min-w-0">
               <div className="font-semibold">
                 OTP Generated for {phone}
                 {clientIdHint ? ` (${clientIdHint})` : ''}
@@ -339,12 +341,23 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
               <div className="text-emerald-800 mt-0.5">
                 {deliveryMode === 'sms'
                   ? 'Enter the 6-digit SMS OTP sent to your mobile number.'
-                  : 'Test SMS Mode (Add FAST2SMS_API_KEY in Secrets for live SMS).'}
+                  : smsFallbackReason
+                    ? `SMS Gateway note: ${smsFallbackReason}. Use Instant Verification OTP below:`
+                    : 'Instant Verification OTP (Add FAST2SMS_API_KEY in Secrets to also send via SMS).'}
               </div>
               {previewOtp && (
-                <div className="mt-1.5 inline-flex items-center gap-2 rounded-lg bg-white border border-emerald-300 px-2.5 py-1 font-mono text-sm font-bold text-slate-900">
-                  <span>OTP:</span>
-                  <span data-testid="preview-otp-code">{previewOtp}</span>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center gap-2 rounded-lg bg-white border border-emerald-300 px-2.5 py-1 font-mono text-sm font-bold text-slate-900">
+                    <span>OTP:</span>
+                    <span data-testid="preview-otp-code">{previewOtp}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOtp(previewOtp)}
+                    className="min-h-[32px] px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold transition-colors"
+                  >
+                    Use OTP
+                  </button>
                 </div>
               )}
             </div>

@@ -1,7 +1,9 @@
 export function normalizeIndianPhone(raw: string): string | null {
   const digits = raw.replace(/\D/g, '');
   let tenDigits = digits;
-  if (digits.length === 12 && digits.startsWith('91')) {
+  if (digits.length === 14 && digits.startsWith('0091')) {
+    tenDigits = digits.slice(4);
+  } else if (digits.length === 12 && digits.startsWith('91')) {
     tenDigits = digits.slice(2);
   } else if (digits.length === 11 && digits.startsWith('0')) {
     tenDigits = digits.slice(1);

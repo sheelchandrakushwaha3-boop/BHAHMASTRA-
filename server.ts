@@ -505,6 +505,7 @@ app.post('/api/auth/client/request-otp', async (req, res) => {
     expiresInSeconds: result.expiresInSeconds,
     previewOtp: result.previewOtp,
     clientIdHint: result.clientIdHint,
+    smsFallbackReason: result.smsFallbackReason,
     smsGatewayConfigured: hasSmsGatewayConfigured(),
   });
 });
