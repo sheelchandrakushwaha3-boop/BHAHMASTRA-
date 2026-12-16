@@ -5,6 +5,7 @@ import {
   FolderPlus,
   Info,
   Layers,
+  LogOut,
   Megaphone,
   MessageSquarePlus,
   Plus,
@@ -14,12 +15,16 @@ import {
   Trash2,
   TrendingDown,
   TrendingUp,
+  UserCheck,
   Volume2,
   VolumeX,
   XCircle,
 } from 'lucide-react';
 import type {
+  AuthSession,
   CallBlock,
+  ClientAccount,
+  OtpLogEntry,
   TradeCall,
   TradeCallAction,
   TradeCallKind,
@@ -35,6 +40,8 @@ import {
   formatCallTime,
   validateTradeCallDraft,
 } from '../utils/tradeCallLogic';
+import { AdminClientManager } from './AdminClientManager';
+import { ClientLoginPanel } from './ClientLoginPanel';
 import { ClientDownloadLinkBar } from './PWAInstallControls';
 
 interface TradeCallsViewProps {
@@ -45,10 +52,25 @@ interface TradeCallsViewProps {
   onSelectBlock: (blockId: string) => void;
   highlightInstallPrompt?: boolean;
   publicOrigin: string;
+  isDevPreview?: boolean;
   soundEnabled: boolean;
   onToggleSound: () => void;
   notificationPermission: NotificationPermission | 'unsupported';
   onRequestNotifications: () => void;
+  authSession: AuthSession | null;
+  initialClientId?: string;
+  onAuthenticated: (session: AuthSession, meta?: { isNewClient?: boolean }) => void;
+  onLogout: () => void;
+  clients: ClientAccount[];
+  pendingOtps: OtpLogEntry[];
+  smsGatewayConfigured: boolean;
+  onCreateClient: (payload: {
+    name: string;
+    phone: string;
+    clientId?: string;
+  }) => Promise<{ ok: boolean; client?: ClientAccount; error?: string }>;
+  onToggleClientActive: (id: string, active: boolean) => Promise<void>;
+  onDeleteClient: (id: string) => Promise<void>;
   onCreateBlock: (payload: { name: string; description: string }) => Promise<{ ok: boolean; block?: CallBlock; error?: string }>;
   onDeleteBlock: (id: string) => Promise<void>;
   onCreateCall: (payload: {
@@ -132,17 +154,40 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
   onSelectBlock,
   highlightInstallPrompt = false,
   publicOrigin,
+  isDevPreview = false,
   soundEnabled,
   onToggleSound,
   notificationPermission,
   onRequestNotifications,
+  authSession,
+  initialClientId = '',
+  onAuthenticated,
+  onLogout,
+  clients,
+  pendingOtps,
+  smsGatewayConfigured,
+  onCreateClient,
+  onToggleClientActive,
+  onDeleteClient,
   onCreateBlock,
   onDeleteBlock,
   onCreateCall,
   onUpdateCallStatus,
   onDeleteCall,
 }) => {
-  const [roleView, setRoleView] = useState<'client' | 'admin'>('client');
+  const [roleView, setRoleView] = useState<'client' | 'admin'>(() =>
+    authSession?.role === 'admin' ? 'admin' : 'client',
+  );
+  const isAdminAuthenticated = authSession?.role === 'admin';
+  const canViewPrivateFeed = Boolean(authSession);
+
+  useEffect(() => {
+    if (authSession?.role === 'admin') {
+      setRoleView('admin');
+    } else if (authSession?.role === 'client') {
+      setRoleView('client');
+    }
+  }, [authSession?.role]);
   const [kindFilter, setKindFilter] = useState<'all' | TradeCallKind>('all');
   const [statusFilter, setStatusFilter] = useState<'All' | TradeCallStatus>('All');
   const [search, setSearch] = useState('');
@@ -435,8 +480,70 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
         </div>
       </div>
 
+      {/* Signed-In Client / Admin Session Status Bar */}
+      {authSession && (
+        <div className="bg-white rounded-2xl border border-emerald-200/90 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 text-xs sm:text-sm">
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+              {authSession.role === 'admin' ? (
+                <ShieldCheck className="w-4 h-4" />
+              ) : (
+                <UserCheck className="w-4 h-4" />
+              )}
+            </div>
+            <div>
+              <div className="font-bold text-slate-900">
+                {authSession.role === 'admin'
+                  ? 'Admin Desk Authenticated'
+                  : `Client ID: ${authSession.clientId} · ${authSession.name}`}
+              </div>
+              <div className="text-xs text-slate-500">
+                {authSession.role === 'admin'
+                  ? 'Full broadcast & Client ID management unlocked'
+                  : `OTP verified (${authSession.phone}) · Live Trade Calls active`}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onLogout}
+            className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      )}
+
+      {/* Share Client App Link & One-Tap Download Bar */}
+      <ClientDownloadLinkBar
+        shareUrl={shareUrl}
+        selectedBlockName={selectedBlockObj?.name ?? null}
+        highlightInstall={highlightInstallPrompt}
+        isDevPreview={isDevPreview}
+      />
+
+      {/* Gate Client Feed when unauthenticated */}
+      {roleView === 'client' && !canViewPrivateFeed && (
+        <ClientLoginPanel
+          initialClientId={initialClientId}
+          defaultTab="login"
+          onAuthenticated={onAuthenticated}
+        />
+      )}
+
+      {/* Gate Admin Desk when Admin password is not verified */}
+      {roleView === 'admin' && !isAdminAuthenticated && (
+        <ClientLoginPanel
+          initialClientId={initialClientId}
+          defaultTab="admin"
+          onAuthenticated={onAuthenticated}
+        />
+      )}
+
       {/* Admin Quick Message & Market Information Bar */}
-      {roleView === 'admin' && (
+      {roleView === 'admin' && isAdminAuthenticated && (
         <section
           aria-label="Admin Quick Message Bar"
           className="bg-white rounded-2xl border border-blue-200/90 shadow-xs p-4 sm:p-5 space-y-3"
@@ -527,71 +634,68 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
         </section>
       )}
 
-      {/* Share Client App Link & One-Tap Download Bar */}
-      <ClientDownloadLinkBar
-        shareUrl={shareUrl}
-        selectedBlockName={selectedBlockObj?.name ?? null}
-        highlightInstall={highlightInstallPrompt}
-      />
-
-      {/* Browser Push Notification Permission Prompt (Client Feed) */}
-      {roleView === 'client' && notificationPermission === 'default' && (
-        <div className="bg-white rounded-2xl border border-blue-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="w-9 h-9 rounded-xl bg-blue-50 text-[#155EEF] flex items-center justify-center shrink-0">
-              <BellRing className="w-4 h-4" />
-            </div>
-            <div>
-              <div className="text-sm font-bold text-slate-900">
-                Get Instant Client Call Notifications
+      {/* Protected Trade Calls, Blocks, Stats & Admin Client Roster */}
+      {((roleView === 'client' && canViewPrivateFeed) ||
+        (roleView === 'admin' && isAdminAuthenticated)) && (
+        <>
+          {/* Browser Push Notification Permission Prompt (Client Feed) */}
+          {roleView === 'client' && notificationPermission === 'default' && (
+            <div className="bg-white rounded-2xl border border-blue-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-blue-50 text-[#155EEF] flex items-center justify-center shrink-0">
+                  <BellRing className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-bold text-slate-900">
+                    Get Instant Client Call Notifications
+                  </div>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Allow browser alerts so you receive immediate pop-up notifications whenever a new trade call or update arrives.
+                  </p>
+                </div>
               </div>
-              <p className="text-xs text-slate-600 mt-0.5">
-                Allow browser alerts so you receive immediate pop-up notifications whenever a new trade call or update arrives.
-              </p>
+              <button
+                type="button"
+                onClick={onRequestNotifications}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#155EEF] hover:bg-[#1049BE] text-white text-xs font-semibold whitespace-nowrap shrink-0"
+              >
+                Enable Alerts
+              </button>
             </div>
-          </div>
-          <button
-            type="button"
-            onClick={onRequestNotifications}
-            className="min-h-[40px] px-4 py-2 rounded-xl bg-[#155EEF] hover:bg-[#1049BE] text-white text-xs font-semibold whitespace-nowrap shrink-0"
-          >
-            Enable Alerts
-          </button>
-        </div>
-      )}
-
-      {/* Call Blocks Section */}
-      <section className="space-y-3" aria-label="Call Blocks">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Layers className="w-4 h-4 text-[#0F3D8A]" />
-            <h3 className="text-sm font-bold text-slate-900">Call &amp; Info Blocks</h3>
-            <span className="text-xs text-slate-500">
-              ({blocks.length} active channels)
-            </span>
-          </div>
-
-          {roleView === 'admin' && (
-            <button
-              type="button"
-              onClick={() => {
-                setShowNewBlockForm((prev) => !prev);
-                setBlockError(null);
-              }}
-              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-[#0F3D8A] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>{showNewBlockForm ? 'Cancel' : 'New Block'}</span>
-            </button>
           )}
-        </div>
 
-        {/* Admin New Block Inline Creator */}
-        {roleView === 'admin' && showNewBlockForm && (
-          <form
-            onSubmit={handleCreateNewBlock}
-            className="bg-white rounded-2xl border border-blue-200 p-4 space-y-3"
-          >
+          {/* Call Blocks Section */}
+          <section className="space-y-3" aria-label="Call Blocks">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Layers className="w-4 h-4 text-[#0F3D8A]" />
+                <h3 className="text-sm font-bold text-slate-900">Call &amp; Info Blocks</h3>
+                <span className="text-xs text-slate-500">
+                  ({blocks.length} active channels)
+                </span>
+              </div>
+
+              {roleView === 'admin' && isAdminAuthenticated && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowNewBlockForm((prev) => !prev);
+                    setBlockError(null);
+                  }}
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-[#0F3D8A] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{showNewBlockForm ? 'Cancel' : 'New Block'}</span>
+                </button>
+              )}
+            </div>
+
+            {/* Admin New Block Inline Creator */}
+            {roleView === 'admin' && isAdminAuthenticated && showNewBlockForm && (
+              <form
+                onSubmit={handleCreateNewBlock}
+                className="bg-white rounded-2xl border border-blue-200 p-4 space-y-3"
+              >
             <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
               <FolderPlus className="w-4 h-4 text-[#155EEF]" />
               <span>Create New Call Block</span>
@@ -702,7 +806,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                   </div>
                 </button>
 
-                {roleView === 'admin' && blocks.length > 1 && (
+                {roleView === 'admin' && isAdminAuthenticated && blocks.length > 1 && (
                   <button
                     type="button"
                     onClick={() => onDeleteBlock(block.id)}
@@ -761,7 +865,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
       </div>
 
       {/* Admin Desk: Structured Trade Call Form */}
-      {roleView === 'admin' && (
+      {roleView === 'admin' && isAdminAuthenticated && (
         <section className="bg-white rounded-2xl border border-slate-200/90 p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -967,6 +1071,19 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
         </section>
       )}
 
+      {/* Admin Desk: Client Login IDs & OTP Manager */}
+      {roleView === 'admin' && isAdminAuthenticated && (
+        <AdminClientManager
+          clients={clients}
+          pendingOtps={pendingOtps}
+          smsGatewayConfigured={smsGatewayConfigured}
+          publicOrigin={publicOrigin}
+          onCreateClient={onCreateClient}
+          onToggleClientActive={onToggleClientActive}
+          onDeleteClient={onDeleteClient}
+        />
+      )}
+
       {/* Client Received Calls & Info Block Feed */}
       <section className="bg-white rounded-2xl border border-slate-200/90 p-5 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -1139,7 +1256,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                   )}
 
                   {/* Admin Record Controls */}
-                  {roleView === 'admin' && (
+                  {roleView === 'admin' && isAdminAuthenticated && (
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <div className="flex flex-wrap items-center gap-2">
                         {!isInfo && call.status !== 'Target Hit' && (
@@ -1190,6 +1307,8 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
           </div>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 };

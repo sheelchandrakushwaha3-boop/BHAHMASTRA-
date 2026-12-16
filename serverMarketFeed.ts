@@ -3,14 +3,14 @@ import {
   INDICES_DATA,
   SECTORS_LIST,
   STOCKS_DATA,
-} from './src/data/marketData';
+} from './src/data/marketData.ts';
 import type {
   IndexQuote,
   InstitutionalFlowDay,
   LiveMarketSnapshot,
   SectorItem,
   StockItem,
-} from './src/types/market';
+} from './src/types/market.ts';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';

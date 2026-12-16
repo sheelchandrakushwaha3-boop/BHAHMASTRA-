@@ -8,18 +8,22 @@ import {
   BarChart3,
   Bell,
   IndianRupee,
+  KeyRound,
   LayoutGrid,
   LineChart,
+  LogOut,
   Megaphone,
   Menu as MenuIcon,
   PiggyBank,
   Search,
+  ShieldCheck,
   Sparkles,
   UserCheck,
   X,
 } from 'lucide-react';
 import { AnalyticsView } from './components/AnalyticsView';
 import { BrahmastraAiView } from './components/BrahmastraAiView';
+import { ClientLoginPanel } from './components/ClientLoginPanel';
 import { ExploreDetailView } from './components/ExploreDetailView';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { MarketOverview } from './components/MarketOverview';
@@ -31,10 +35,13 @@ import { TradeCallsView } from './components/TradeCallsView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallControls';
 import { FII_DII_HISTORY, INDICES_DATA, SECTORS_LIST, STOCKS_DATA } from './data/marketData';
 import type {
+  AuthSession,
   CallBlock,
+  ClientAccount,
   ExploreModuleId,
   LiveMarketSnapshot,
   MainTab,
+  OtpLogEntry,
   StockItem,
   TradeCall,
   TradeCallAction,
@@ -42,6 +49,7 @@ import type {
   TradeCallSegment,
   TradeCallStatus,
 } from './types/market';
+import { normalizeClientId } from './utils/authLogic';
 import {
   formatCrores,
   formatINR,
@@ -113,6 +121,18 @@ export default function App() {
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [pendingAiPrompt, setPendingAiPrompt] = useState<string | null>(null);
 
+  const [initialClientId] = useState<string>(() =>
+    normalizeClientId(initialParams?.get('clientId') || ''),
+  );
+
+  // Auth & Client Access state (token kept strictly in React memory)
+  const [authSession, setAuthSession] = useState<AuthSession | null>(null);
+  const [loginModalOpen, setLoginModalOpen] = useState(false);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const [clients, setClients] = useState<ClientAccount[]>([]);
+  const [pendingOtps, setPendingOtps] = useState<OtpLogEntry[]>([]);
+  const [smsGatewayConfigured, setSmsGatewayConfigured] = useState(false);
+
   // Live Call Blocks, Trade Calls & Client Notifications state
   const [callBlocks, setCallBlocks] = useState<CallBlock[]>([]);
   const [selectedBlockId, setSelectedBlockId] = useState<string>(
@@ -122,7 +142,12 @@ export default function App() {
     () => initialParams?.get('install') === '1',
   );
   const [publicOrigin, setPublicOrigin] = useState<string>(() =>
-    typeof window !== 'undefined' ? window.location.origin : '',
+    typeof window !== 'undefined'
+      ? window.location.origin.replace('://ais-dev-', '://ais-pre-')
+      : '',
+  );
+  const [isDevPreview, setIsDevPreview] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.location.origin.includes('ais-dev-') : false,
   );
   const [tradeCalls, setTradeCalls] = useState<TradeCall[]>([]);
   const [callsLoading, setCallsLoading] = useState(true);
@@ -171,30 +196,97 @@ export default function App() {
     saveWatchlist(watchlist);
   }, [watchlist]);
 
+  const handleLogout = () => {
+    setAuthSession(null);
+    setTradeCalls([]);
+    setClients([]);
+    setPendingOtps([]);
+    setUnreadCallsCount(0);
+    setLiveCallToast(null);
+    setLoginNotice(null);
+  };
+
+  const fetchProtectedData = async (session: AuthSession) => {
+    setCallsLoading(true);
+    try {
+      const headers = { Authorization: `Bearer ${session.token}` };
+      const [blocksRes, callsRes, clientsRes] = await Promise.all([
+        fetch('/api/blocks', { headers }),
+        fetch('/api/calls', { headers }),
+        session.role === 'admin' ? fetch('/api/clients', { headers }) : Promise.resolve(null),
+      ]);
+
+      if (callsRes.status === 401) {
+        handleLogout();
+        return;
+      }
+
+      if (blocksRes.ok) {
+        const blocksData = (await blocksRes.json()) as { blocks?: CallBlock[] };
+        if (Array.isArray(blocksData.blocks)) {
+          setCallBlocks(blocksData.blocks);
+        }
+      }
+
+      if (callsRes.ok) {
+        const callsData = (await callsRes.json()) as { calls?: TradeCall[] };
+        if (Array.isArray(callsData.calls)) {
+          setTradeCalls(callsData.calls);
+        }
+      }
+
+      if (clientsRes && clientsRes.ok) {
+        const clientData = (await clientsRes.json()) as {
+          clients?: ClientAccount[];
+          otps?: OtpLogEntry[];
+          smsGatewayConfigured?: boolean;
+        };
+        if (Array.isArray(clientData.clients)) setClients(clientData.clients);
+        if (Array.isArray(clientData.otps)) setPendingOtps(clientData.otps);
+        setSmsGatewayConfigured(Boolean(clientData.smsGatewayConfigured));
+      }
+    } catch {
+      // Keep existing state if offline
+    } finally {
+      setCallsLoading(false);
+    }
+  };
+
+  const handleAuthenticated = (session: AuthSession, meta?: { isNewClient?: boolean }) => {
+    setAuthSession(session);
+    setLoginModalOpen(false);
+    if (meta?.isNewClient && session.clientId) {
+      setLoginNotice(
+        `Registration complete! Your permanent Client Login ID is ${session.clientId}. Save it for future OTP logins.`,
+      );
+    } else {
+      setLoginNotice(null);
+    }
+    void fetchProtectedData(session);
+  };
+
   useEffect(() => {
     let active = true;
     Promise.all([
       fetch('/api/blocks').then((res) => (res.ok ? res.json() : { blocks: [] })),
-      fetch('/api/calls').then((res) => (res.ok ? res.json() : { calls: [] })),
       fetch('/api/app-info').then((res) => (res.ok ? res.json() : { appUrl: null })),
       fetch('/api/market/live').then((res) => (res.ok ? res.json() : null)),
     ])
       .then(
-        ([blocksData, callsData, appInfo, marketData]: [
+        ([blocksData, appInfo, marketData]: [
           { blocks?: CallBlock[] },
-          { calls?: TradeCall[] },
-          { appUrl?: string | null },
+          { appUrl?: string | null; isDevPreview?: boolean },
           { snapshot?: LiveMarketSnapshot } | null,
         ]) => {
           if (!active) return;
           if (Array.isArray(blocksData.blocks)) {
             setCallBlocks(blocksData.blocks);
           }
-          if (Array.isArray(callsData.calls)) {
-            setTradeCalls(callsData.calls);
-          }
           if (appInfo.appUrl) {
             setPublicOrigin(appInfo.appUrl);
+          }
+          if (typeof appInfo.isDevPreview === 'boolean') {
+            setIsDevPreview(appInfo.isDevPreview);
           }
           if (marketData?.snapshot) {
             applyLiveMarketSnapshot(marketData.snapshot);
@@ -212,7 +304,33 @@ export default function App() {
     };
   }, []);
 
+  // Public Live NSE/BSE + FII/DII SSE stream
   useEffect(() => {
+    const marketStream = new EventSource('/api/market/stream');
+
+    marketStream.addEventListener('market:snapshot', (event) => {
+      try {
+        const snapshot = JSON.parse((event as MessageEvent<string>).data) as LiveMarketSnapshot;
+        applyLiveMarketSnapshot(snapshot);
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    });
+
+    return () => {
+      marketStream.close();
+    };
+  }, []);
+
+  // Authenticated Trade Call & Admin SSE stream (uses Authorization header, never URL query tokens)
+  useEffect(() => {
+    const token = authSession?.token;
+    if (!token) return;
+
+    let cancelled = false;
+    let reconnectTimer: number | null = null;
+    const controller = new AbortController();
+
     const notifyIncoming = (call: TradeCall, kind: 'new' | 'update') => {
       setLiveCallToast({ call, kind });
       if (activeTabRef.current !== 'calls') {
@@ -239,73 +357,109 @@ export default function App() {
       }
     };
 
-    const eventSource = new EventSource('/api/calls/stream');
-
-    eventSource.addEventListener('call:created', (event) => {
+    const handleSseEvent = (eventName: string, rawData: string) => {
       try {
-        const call = JSON.parse((event as MessageEvent<string>).data) as TradeCall;
-        setTradeCalls((prev) => mergeTradeCallEvent(prev, call));
-        notifyIncoming(call, 'new');
-      } catch {
-        // Ignore malformed SSE payload
-      }
-    });
-
-    eventSource.addEventListener('call:updated', (event) => {
-      try {
-        const call = JSON.parse((event as MessageEvent<string>).data) as TradeCall;
-        setTradeCalls((prev) => mergeTradeCallEvent(prev, call));
-        notifyIncoming(call, 'update');
-      } catch {
-        // Ignore malformed SSE payload
-      }
-    });
-
-    eventSource.addEventListener('call:deleted', (event) => {
-      try {
-        const payload = JSON.parse((event as MessageEvent<string>).data) as { id?: string };
-        if (payload.id) {
-          setTradeCalls((prev) => prev.filter((c) => c.id !== payload.id));
+        if (eventName === 'call:created') {
+          const call = JSON.parse(rawData) as TradeCall;
+          setTradeCalls((prev) => mergeTradeCallEvent(prev, call));
+          notifyIncoming(call, 'new');
+        } else if (eventName === 'call:updated') {
+          const call = JSON.parse(rawData) as TradeCall;
+          setTradeCalls((prev) => mergeTradeCallEvent(prev, call));
+          notifyIncoming(call, 'update');
+        } else if (eventName === 'call:deleted') {
+          const payload = JSON.parse(rawData) as { id?: string };
+          if (payload.id) {
+            setTradeCalls((prev) => prev.filter((c) => c.id !== payload.id));
+          }
+        } else if (eventName === 'block:created') {
+          const block = JSON.parse(rawData) as CallBlock;
+          setCallBlocks((prev) => (prev.some((b) => b.id === block.id) ? prev : [...prev, block]));
+        } else if (eventName === 'block:deleted') {
+          const payload = JSON.parse(rawData) as { id?: string };
+          if (payload.id) {
+            setCallBlocks((prev) => prev.filter((b) => b.id !== payload.id));
+            setSelectedBlockId((prev) => (prev === payload.id ? 'all' : prev));
+          }
+        } else if (eventName === 'otp:updated') {
+          const payload = JSON.parse(rawData) as { otps?: OtpLogEntry[] };
+          if (Array.isArray(payload.otps)) {
+            setPendingOtps(payload.otps);
+          }
+        } else if (eventName === 'client:created') {
+          const client = JSON.parse(rawData) as ClientAccount;
+          setClients((prev) => (prev.some((c) => c.id === client.id) ? prev : [client, ...prev]));
         }
       } catch {
         // Ignore malformed SSE payload
       }
-    });
+    };
 
-    eventSource.addEventListener('block:created', (event) => {
+    const connectStream = async () => {
       try {
-        const block = JSON.parse((event as MessageEvent<string>).data) as CallBlock;
-        setCallBlocks((prev) => (prev.some((b) => b.id === block.id) ? prev : [...prev, block]));
-      } catch {
-        // Ignore malformed SSE payload
-      }
-    });
+        const res = await fetch('/api/calls/stream', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (res.status === 401) {
+          handleLogout();
+          return;
+        }
+        if (!res.ok || !res.body) {
+          throw new Error('Stream unavailable');
+        }
 
-    eventSource.addEventListener('block:deleted', (event) => {
-      try {
-        const payload = JSON.parse((event as MessageEvent<string>).data) as { id?: string };
-        if (payload.id) {
-          setCallBlocks((prev) => prev.filter((b) => b.id !== payload.id));
-          setSelectedBlockId((prev) => (prev === payload.id ? 'all' : prev));
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+          let boundary = buffer.indexOf('\n\n');
+          while (boundary !== -1) {
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            boundary = buffer.indexOf('\n\n');
+
+            if (!frame.trim() || frame.startsWith(':')) continue;
+            let eventName = 'message';
+            const dataLines: string[] = [];
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event:')) {
+                eventName = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+            if (dataLines.length > 0) {
+              handleSseEvent(eventName, dataLines.join('\n'));
+            }
+          }
         }
       } catch {
-        // Ignore malformed SSE payload
+        // Reconnect below unless unmounted or signed out
       }
-    });
 
-    eventSource.addEventListener('market:snapshot', (event) => {
-      try {
-        const snapshot = JSON.parse((event as MessageEvent<string>).data) as LiveMarketSnapshot;
-        applyLiveMarketSnapshot(snapshot);
-      } catch {
-        // Ignore malformed SSE payload
+      if (!cancelled && !controller.signal.aborted) {
+        reconnectTimer = window.setTimeout(() => {
+          void connectStream();
+        }, 3000);
       }
-    });
+    };
+
+    void connectStream();
 
     return () => {
-      eventSource.close();
+      cancelled = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      controller.abort();
     };
-  }, []);
+  }, [authSession?.token]);
 
   useEffect(() => {
     if (!liveCallToast) return;
@@ -368,6 +522,13 @@ export default function App() {
     }
   };
 
+  const authHeaders = (json = false): Record<string, string> => {
+    const headers: Record<string, string> = {};
+    if (json) headers['Content-Type'] = 'application/json';
+    if (authSession?.token) headers.Authorization = `Bearer ${authSession.token}`;
+    return headers;
+  };
+
   const handleCreateBlock = async (payload: {
     name: string;
     description: string;
@@ -375,9 +536,13 @@ export default function App() {
     try {
       const res = await fetch('/api/blocks', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify(payload),
       });
+      if (res.status === 401) {
+        handleLogout();
+        return { ok: false, error: 'Admin sign-in expired.' };
+      }
       const data = (await res.json()) as { block?: CallBlock; error?: string };
       if (!res.ok || !data.block) {
         return { ok: false, error: data.error ?? 'Failed to create call block.' };
@@ -395,7 +560,12 @@ export default function App() {
     try {
       const res = await fetch(`/api/blocks/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        headers: authHeaders(false),
       });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
       if (res.ok) {
         setCallBlocks((prev) => prev.filter((b) => b.id !== id));
         setSelectedBlockId((prev) => (prev === id ? 'all' : prev));
@@ -420,9 +590,13 @@ export default function App() {
     try {
       const res = await fetch('/api/calls', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify(payload),
       });
+      if (res.status === 401) {
+        handleLogout();
+        return { ok: false, error: 'Admin sign-in expired.' };
+      }
       const data = (await res.json()) as { call?: TradeCall; error?: string };
       if (!res.ok || !data.call) {
         return { ok: false, error: data.error ?? 'Failed to send trade call.' };
@@ -454,9 +628,13 @@ export default function App() {
     try {
       const res = await fetch(`/api/calls/${encodeURIComponent(id)}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({ status }),
       });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
       const data = (await res.json()) as { call?: TradeCall };
       if (res.ok && data.call) {
         setTradeCalls((prev) => mergeTradeCallEvent(prev, data.call!));
@@ -470,9 +648,80 @@ export default function App() {
     try {
       const res = await fetch(`/api/calls/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        headers: authHeaders(false),
       });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
       if (res.ok) {
         setTradeCalls((prev) => prev.filter((c) => c.id !== id));
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  };
+
+  const handleCreateClient = async (payload: {
+    name: string;
+    phone: string;
+    clientId?: string;
+  }): Promise<{ ok: boolean; client?: ClientAccount; error?: string }> => {
+    try {
+      const res = await fetch('/api/clients', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return { ok: false, error: 'Admin sign-in expired.' };
+      }
+      const data = (await res.json()) as { client?: ClientAccount; error?: string };
+      if (!res.ok || !data.client) {
+        return { ok: false, error: data.error ?? 'Could not create client.' };
+      }
+      setClients((prev) =>
+        prev.some((c) => c.id === data.client!.id) ? prev : [data.client!, ...prev],
+      );
+      return { ok: true, client: data.client };
+    } catch {
+      return { ok: false, error: 'Network error while creating client.' };
+    }
+  };
+
+  const handleToggleClientActive = async (id: string, active: boolean) => {
+    try {
+      const res = await fetch(`/api/clients/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: authHeaders(true),
+        body: JSON.stringify({ active }),
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      const data = (await res.json()) as { client?: ClientAccount };
+      if (res.ok && data.client) {
+        setClients((prev) => prev.map((c) => (c.id === id ? data.client! : c)));
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  };
+
+  const handleDeleteClient = async (id: string) => {
+    try {
+      const res = await fetch(`/api/clients/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: authHeaders(false),
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      if (res.ok) {
+        setClients((prev) => prev.filter((c) => c.id !== id));
       }
     } catch {
       // Ignore transient network errors
@@ -551,7 +800,7 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-slate-100 space-y-3">
-          <PWAInstallButton shareUrl={clientShareUrl} />
+          <PWAInstallButton shareUrl={clientShareUrl} isDevPreview={isDevPreview} />
           <div className="space-y-1.5 pt-1">
             <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
               <span>NIFTY 50</span>
@@ -621,10 +870,47 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 relative">
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0 relative">
+            {/* Client / Admin Login or Active Badge */}
+            {!authSession ? (
+              <button
+                type="button"
+                onClick={() => setLoginModalOpen(true)}
+                className="min-h-[36px] px-2.5 sm:px-3 rounded-xl bg-[#0F3D8A] hover:bg-[#0A2C66] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                <span>Login</span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleNavigateTab('calls')}
+                  title={`Signed in as ${authSession.clientId ?? 'Admin'}`}
+                  className="min-h-[36px] px-2 sm:px-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] sm:text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                >
+                  {authSession.role === 'admin' ? (
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="font-mono">{authSession.clientId ?? 'Admin'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  aria-label="Sign out"
+                  title="Sign Out"
+                  className="min-h-[36px] min-w-[34px] flex items-center justify-center rounded-xl text-slate-500 hover:text-rose-700 hover:bg-rose-50 transition-colors"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
             {/* Install App CTA on Mobile/Tablet Header */}
             <div className="lg:hidden">
-              <PWAInstallButton shareUrl={clientShareUrl} compact iconOnlyOnMobile />
+              <PWAInstallButton shareUrl={clientShareUrl} compact iconOnlyOnMobile isDevPreview={isDevPreview} />
             </div>
 
             {/* Rupee Market Pulse Trigger */}
@@ -742,41 +1028,57 @@ export default function App() {
                   </button>
                 </div>
 
-                {tradeCalls.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
-                      <span>Latest Calls &amp; Info</span>
-                      <button
-                        type="button"
-                        onClick={() => handleNavigateTab('calls')}
-                        className="text-[#155EEF] hover:underline"
-                      >
-                        Open All
-                      </button>
-                    </div>
-                    <div className="divide-y divide-slate-100 text-xs">
-                      {tradeCalls.slice(0, 3).map((call) => (
+                {!authSession ? (
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-700 space-y-2">
+                    <p>Sign in with your Client ID, Mobile Number &amp; OTP to view private Trade Call alerts.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAlertsOpen(false);
+                        setLoginModalOpen(true);
+                      }}
+                      className="w-full py-1.5 rounded-lg bg-[#155EEF] hover:bg-[#1049BE] text-white font-semibold"
+                    >
+                      Client Login (OTP)
+                    </button>
+                  </div>
+                ) : (
+                  tradeCalls.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                        <span>Latest Calls &amp; Info</span>
                         <button
-                          key={call.id}
                           type="button"
                           onClick={() => handleNavigateTab('calls')}
-                          className="w-full py-2 text-left hover:bg-slate-50 rounded-lg px-1"
+                          className="text-[#155EEF] hover:underline"
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-slate-900 truncate">
-                              {call.kind === 'info' ? `INFO · ${call.symbol}` : `${call.action} ${call.symbol}`}
-                            </span>
-                            <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
-                              {call.kind === 'info' ? call.advisorName : formatINR(call.entryPrice)}
-                            </span>
-                          </div>
-                          <div className="text-slate-500 mt-0.5 truncate">
-                            {call.kind === 'info' ? call.message : call.status} · {formatCallTime(call.createdAt)}
-                          </div>
+                          Open All
                         </button>
-                      ))}
+                      </div>
+                      <div className="divide-y divide-slate-100 text-xs">
+                        {tradeCalls.slice(0, 3).map((call) => (
+                          <button
+                            key={call.id}
+                            type="button"
+                            onClick={() => handleNavigateTab('calls')}
+                            className="w-full py-2 text-left hover:bg-slate-50 rounded-lg px-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-slate-900 truncate">
+                                {call.kind === 'info' ? `INFO · ${call.symbol}` : `${call.action} ${call.symbol}`}
+                              </span>
+                              <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+                                {call.kind === 'info' ? call.advisorName : formatINR(call.entryPrice)}
+                              </span>
+                            </div>
+                            <div className="text-slate-500 mt-0.5 truncate">
+                              {call.kind === 'info' ? call.message : call.status} · {formatCallTime(call.createdAt)}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  </div>
+                  )
                 )}
 
                 <div className="border-t border-slate-100 pt-2 divide-y divide-slate-100 text-xs">
@@ -822,6 +1124,23 @@ export default function App() {
 
         {/* Main Viewport */}
         <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 pb-24 lg:pb-10">
+          {loginNotice && (
+            <div
+              role="status"
+              className="mb-4 rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs sm:text-sm text-emerald-900 flex items-center justify-between gap-3"
+            >
+              <span className="font-semibold">{loginNotice}</span>
+              <button
+                type="button"
+                onClick={() => setLoginNotice(null)}
+                aria-label="Dismiss registration notice"
+                className="p-1 rounded-lg text-emerald-700 hover:bg-emerald-100 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {activeTab === 'market' && !activeExplore && (
             <MarketOverview
               indices={liveMarket.indices}
@@ -835,6 +1154,15 @@ export default function App() {
               onRefreshMarket={handleRefreshMarket}
               recentCalls={tradeCalls}
               unreadCallsCount={unreadCallsCount}
+              isAuthenticated={Boolean(authSession)}
+              clientLabel={
+                authSession
+                  ? authSession.role === 'admin'
+                    ? 'Admin Desk'
+                    : `${authSession.clientId} · Verified`
+                  : null
+              }
+              onOpenLogin={() => setLoginModalOpen(true)}
               onOpenCalls={() => handleNavigateTab('calls')}
               onOpenExplore={handleOpenExplore}
               onSelectStock={setSelectedStock}
@@ -875,10 +1203,21 @@ export default function App() {
               onSelectBlock={setSelectedBlockId}
               highlightInstallPrompt={highlightInstallPrompt}
               publicOrigin={publicOrigin}
+              isDevPreview={isDevPreview}
               soundEnabled={soundEnabled}
               onToggleSound={() => setSoundEnabled((prev) => !prev)}
               notificationPermission={notificationPermission}
               onRequestNotifications={handleRequestNotifications}
+              authSession={authSession}
+              initialClientId={initialClientId}
+              onAuthenticated={handleAuthenticated}
+              onLogout={handleLogout}
+              clients={clients}
+              pendingOtps={pendingOtps}
+              smsGatewayConfigured={smsGatewayConfigured}
+              onCreateClient={handleCreateClient}
+              onToggleClientActive={handleToggleClientActive}
+              onDeleteClient={handleDeleteClient}
               onCreateBlock={handleCreateBlock}
               onDeleteBlock={handleDeleteBlock}
               onCreateCall={handleCreateCall}
@@ -1096,6 +1435,36 @@ export default function App() {
         onAskAi={handleSubmitAiQuery}
         onClose={() => setSelectedStock(null)}
       />
+
+      {/* Client Verification Login Modal */}
+      {loginModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Client Verification Login"
+          onClick={() => setLoginModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg relative"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setLoginModalOpen(false)}
+              aria-label="Close login modal"
+              className="absolute top-4 right-4 z-10 p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <ClientLoginPanel
+              initialClientId={initialClientId}
+              defaultTab="login"
+              onAuthenticated={handleAuthenticated}
+            />
+          </div>
+        </div>
+      )}
 
       <OfflineIndicator />
     </div>

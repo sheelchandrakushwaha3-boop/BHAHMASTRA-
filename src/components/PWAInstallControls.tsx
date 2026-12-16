@@ -1,17 +1,30 @@
 import React, { useState } from 'react';
-import { Check, Copy, Download, Send, Share2, Smartphone, WifiOff, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Send,
+  Share2,
+  Smartphone,
+  WifiOff,
+  X,
+} from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 
 interface PWAInstallButtonProps {
   shareUrl: string;
   compact?: boolean;
   iconOnlyOnMobile?: boolean;
+  isDevPreview?: boolean;
 }
 
 export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   shareUrl,
   compact = false,
   iconOnlyOnMobile = false,
+  isDevPreview = false,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [guideOpen, setGuideOpen] = useState(false);
@@ -116,7 +129,15 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
             )}
 
             <div className="space-y-2">
-              <div className="text-xs font-semibold text-slate-700">Client App Download Link</div>
+              <div className="text-xs font-semibold text-slate-700">Client App Share &amp; Install Link</div>
+              {isDevPreview && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-950 flex items-start gap-2 leading-relaxed">
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                  <span>
+                    Make sure the app is <strong>Published</strong> in AI Studio before sharing so clients can open this link directly on any phone without Google sign-in.
+                  </span>
+                </div>
+              )}
               <div className="flex items-center gap-2">
                 <input
                   type="text"
@@ -134,6 +155,22 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                   <span>{copied ? 'Copied' : 'Copy'}</span>
                 </button>
               </div>
+            </div>
+
+            <div className="rounded-xl bg-blue-50/70 border border-blue-200 p-3 text-[11px] text-slate-700 space-y-1.5 leading-relaxed">
+              <div className="font-bold text-[#0F3D8A]">Need an Android .APK file for WhatsApp/Telegram?</div>
+              <p>
+                Copy your live <strong>Published</strong> link above and paste it on <strong>PWABuilder</strong> to package BRAHMASTRA into an installable Android <code className="font-mono">.apk</code> file in 1 minute.
+              </p>
+              <a
+                href="https://www.pwabuilder.com/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-semibold text-[#155EEF] hover:underline"
+              >
+                <span>Open PWABuilder (.APK Generator)</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -176,12 +213,14 @@ interface ClientDownloadLinkBarProps {
   shareUrl: string;
   selectedBlockName: string | null;
   highlightInstall?: boolean;
+  isDevPreview?: boolean;
 }
 
 export const ClientDownloadLinkBar: React.FC<ClientDownloadLinkBarProps> = ({
   shareUrl,
   selectedBlockName,
   highlightInstall = false,
+  isDevPreview = false,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -215,10 +254,11 @@ export const ClientDownloadLinkBar: React.FC<ClientDownloadLinkBarProps> = ({
           <div className="text-sm font-bold">
             {selectedBlockName
               ? `Client App Link · ${selectedBlockName}`
-              : 'Share Client App Link & Download'}
+              : 'Share Client App Link & Mobile Install'}
           </div>
           <p className={`text-xs leading-relaxed ${highlightInstall ? 'text-blue-100' : 'text-slate-500'}`}>
-            Send this link to multiple clients so they can open and install BRAHMASTRA on Android, iPhone, or Desktop and receive instant call notifications.
+            Send this shared link to clients on WhatsApp or Telegram. On mobile, tap <strong>Install App</strong> (or Chrome ⋮ → Add to Home screen) for instant icon &amp; alerts.
+            {isDevPreview ? ' Make sure your app is Published so external phones can open it without sign-in.' : ''}
           </p>
         </div>
       </div>
@@ -264,7 +304,7 @@ export const ClientDownloadLinkBar: React.FC<ClientDownloadLinkBarProps> = ({
           <span>Telegram</span>
         </a>
 
-        <PWAInstallButton shareUrl={shareUrl} compact />
+        <PWAInstallButton shareUrl={shareUrl} compact isDevPreview={isDevPreview} />
       </div>
     </section>
   );

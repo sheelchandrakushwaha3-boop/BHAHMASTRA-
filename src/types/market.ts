@@ -236,3 +236,32 @@ export interface LiveMarketSnapshot {
   lastUpdated: string;
 }
 
+export interface ClientAccount {
+  id: string;
+  clientId: string;
+  name: string;
+  phone: string;
+  active: boolean;
+  allowedBlockIds: string[];
+  createdAt: string;
+  lastLoginAt?: string;
+}
+
+export interface OtpLogEntry {
+  clientId: string;
+  phone: string;
+  name: string;
+  otp: string;
+  expiresAt: string;
+  deliveryMode: 'sms' | 'preview';
+}
+
+export interface AuthSession {
+  token: string;
+  role: 'client' | 'admin';
+  clientId?: string;
+  name: string;
+  phone?: string;
+  allowedBlockIds: string[];
+}
+

@@ -1,11 +1,29 @@
 import 'dotenv/config';
-import express, { type Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { getCachedMarketSnapshot, getLiveMarketSnapshot } from './serverMarketFeed';
+import { getCachedMarketSnapshot, getLiveMarketSnapshot } from './serverMarketFeed.ts';
+import {
+  createSessionToken,
+  extractBearerToken,
+  generateNextClientId,
+  getActivePreviewOtps,
+  getAdminAuthStatus,
+  hasSmsGatewayConfigured,
+  issueClientOtp,
+  loadClientsStore,
+  saveClientsStore,
+  setupInitialAdminPasscode,
+  verifyAdminPasscode,
+  verifyClientOtp,
+  verifySessionToken,
+  type SessionPayload,
+  type StoredClientAccount,
+} from './serverAuth.ts';
+import { normalizeClientId, normalizeIndianPhone } from './src/utils/authLogic.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,7 +31,7 @@ const __dirname = path.dirname(__filename);
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.resolve(__dirname, '.data');
 const CALLS_FILE = path.join(DATA_DIR, 'trade-calls.json');
 const BLOCKS_FILE = path.join(DATA_DIR, 'call-blocks.json');
@@ -175,10 +193,14 @@ function ensureBlocksStore(): ServerCallBlock[] {
 }
 
 function writeBlocksStore(blocks: ServerCallBlock[]): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(BLOCKS_FILE, JSON.stringify(blocks, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to write call blocks store:', err);
   }
-  fs.writeFileSync(BLOCKS_FILE, JSON.stringify(blocks, null, 2), 'utf-8');
 }
 
 function ensureCallsStore(): ServerTradeCall[] {
@@ -205,25 +227,82 @@ function ensureCallsStore(): ServerTradeCall[] {
 }
 
 function writeCallsStore(calls: ServerTradeCall[]): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(CALLS_FILE, JSON.stringify(calls, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to write trade calls store:', err);
   }
-  fs.writeFileSync(CALLS_FILE, JSON.stringify(calls, null, 2), 'utf-8');
 }
 
 let callBlocksStore: ServerCallBlock[] = ensureBlocksStore();
 let tradeCallsStore: ServerTradeCall[] = ensureCallsStore();
-const sseClients = new Set<Response>();
+let clientsStore: StoredClientAccount[] = loadClientsStore();
 
-function broadcastSseEvent(eventName: string, payload: unknown): void {
+const marketSseClients = new Set<Response>();
+const authenticatedSseClients = new Map<Response, SessionPayload>();
+
+function canSessionAccessBlock(session: SessionPayload, blockId?: string): boolean {
+  if (session.role === 'admin') return true;
+  if (session.allowedBlockIds.includes('all')) return true;
+  return Boolean(blockId && session.allowedBlockIds.includes(blockId));
+}
+
+function broadcastMarketSseEvent(eventName: string, payload: unknown): void {
   const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
-  for (const client of sseClients) {
+  for (const client of marketSseClients) {
     try {
       client.write(frame);
     } catch {
-      sseClients.delete(client);
+      marketSseClients.delete(client);
     }
   }
+}
+
+function broadcastSseEvent(
+  eventName: string,
+  payload: unknown,
+  options?: { adminOnly?: boolean; blockId?: string },
+): void {
+  const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const [res, session] of authenticatedSseClients.entries()) {
+    if (options?.adminOnly && session.role !== 'admin') continue;
+    if (options?.blockId && !canSessionAccessBlock(session, options.blockId)) continue;
+    try {
+      res.write(frame);
+    } catch {
+      authenticatedSseClients.delete(res);
+    }
+  }
+}
+
+function resolveRequestSession(req: Request): SessionPayload | null {
+  const token = extractBearerToken(req.headers.authorization);
+  return verifySessionToken(token, clientsStore);
+}
+
+function requireAuth(req: Request, res: Response): SessionPayload | null {
+  const session = resolveRequestSession(req);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return null;
+  }
+  return session;
+}
+
+function requireAdmin(req: Request, res: Response): SessionPayload | null {
+  const session = resolveRequestSession(req);
+  if (!session) {
+    res.status(401).json({ error: 'Admin sign-in required.' });
+    return null;
+  }
+  if (session.role !== 'admin') {
+    res.status(403).json({ error: 'Admin permission required.' });
+    return null;
+  }
+  return session;
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -245,13 +324,35 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', app: 'BRAHMASTRA' });
 });
 
-app.get('/api/app-info', (_req, res) => {
+app.get('/api/app-info', (req, res) => {
+  const rawHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+  const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
   const rawAppUrl = process.env.APP_URL?.trim();
-  const appUrl =
+
+  const normalizedEnvUrl =
     rawAppUrl && rawAppUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(rawAppUrl)
-      ? rawAppUrl.replace(/\/+$/, '')
+      ? rawAppUrl.replace(/\/+$/, '').replace('://ais-dev-', '://ais-pre-')
       : null;
-  res.json({ appUrl });
+
+  const isLocalHost =
+    !rawHost ||
+    rawHost.startsWith('localhost') ||
+    rawHost.startsWith('127.0.0.1') ||
+    rawHost.startsWith('0.0.0.0');
+
+  const requestOrigin = !isLocalHost
+    ? `${proto}://${rawHost}`.replace(/\/+$/, '').replace('://ais-dev-', '://ais-pre-')
+    : null;
+
+  const appUrl =
+    requestOrigin && !requestOrigin.includes('ais-pre-')
+      ? requestOrigin
+      : normalizedEnvUrl || requestOrigin;
+
+  const isDevPreview =
+    rawHost.includes('ais-dev-') || Boolean(rawAppUrl?.includes('ais-dev-'));
+
+  res.json({ appUrl, isDevPreview });
 });
 
 app.get('/api/market/live', async (_req, res) => {
@@ -266,46 +367,342 @@ app.get('/api/market/live', async (_req, res) => {
 app.post('/api/market/refresh', async (_req, res) => {
   try {
     const snapshot = await getLiveMarketSnapshot(true);
-    broadcastSseEvent('market:snapshot', snapshot);
+    broadcastMarketSseEvent('market:snapshot', snapshot);
     res.json({ snapshot });
   } catch {
     res.status(502).json({ error: 'Unable to refresh live NSE market feed right now.' });
   }
 });
 
-app.get('/api/calls/stream', (req, res) => {
+// Public live NSE/BSE & FII/DII stream (no private call/client data)
+app.get('/api/market/stream', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
-  res.write(`event: connected\ndata: ${JSON.stringify({ count: tradeCallsStore.length })}\n\n`);
   const cached = getCachedMarketSnapshot();
   if (cached.isLive) {
     res.write(`event: market:snapshot\ndata: ${JSON.stringify(cached)}\n\n`);
   }
-  sseClients.add(res);
+  marketSseClients.add(res);
 
   const heartbeat = setInterval(() => {
     try {
       res.write(': heartbeat\n\n');
     } catch {
       clearInterval(heartbeat);
-      sseClients.delete(res);
+      marketSseClients.delete(res);
     }
   }, 25000);
 
   req.on('close', () => {
     clearInterval(heartbeat);
-    sseClients.delete(res);
+    marketSseClients.delete(res);
   });
 });
 
-app.get('/api/blocks', (_req, res) => {
-  res.json({ blocks: callBlocksStore });
+// Auth & OTP Routes
+app.get('/api/auth/session', (req, res) => {
+  const session = resolveRequestSession(req);
+  if (!session) {
+    res.json({ session: null });
+    return;
+  }
+  res.json({
+    session: {
+      role: session.role,
+      clientId: session.clientId,
+      name: session.name,
+      phone: session.phone,
+      allowedBlockIds: session.allowedBlockIds,
+    },
+  });
+});
+
+app.get('/api/auth/admin/status', (_req, res) => {
+  res.json(getAdminAuthStatus());
+});
+
+app.post('/api/auth/admin/setup', (req, res) => {
+  const { password } = req.body as { password?: string };
+  if (typeof password !== 'string') {
+    res.status(400).json({ error: 'Password is required.' });
+    return;
+  }
+  const setup = setupInitialAdminPasscode(password);
+  if (!setup.ok) {
+    res.status(400).json({ error: setup.error });
+    return;
+  }
+  const token = createSessionToken({
+    role: 'admin',
+    name: 'Brahmastra Admin',
+    allowedBlockIds: ['all'],
+  });
+  res.status(201).json({
+    session: {
+      token,
+      role: 'admin',
+      name: 'Brahmastra Admin',
+      allowedBlockIds: ['all'],
+    },
+  });
+});
+
+app.post('/api/auth/admin/login', (req, res) => {
+  const { password } = req.body as { password?: string };
+  if (typeof password !== 'string' || !password.trim()) {
+    res.status(400).json({ error: 'Enter your Admin password.' });
+    return;
+  }
+  const rateKey = req.ip || 'unknown';
+  const verified = verifyAdminPasscode(password, rateKey);
+  if (!verified.ok) {
+    res.status(401).json({ error: verified.error });
+    return;
+  }
+  const token = createSessionToken({
+    role: 'admin',
+    name: 'Brahmastra Admin',
+    allowedBlockIds: ['all'],
+  });
+  res.json({
+    session: {
+      token,
+      role: 'admin',
+      name: 'Brahmastra Admin',
+      allowedBlockIds: ['all'],
+    },
+  });
+});
+
+app.post('/api/auth/client/request-otp', async (req, res) => {
+  const body = req.body as {
+    mode?: 'login' | 'register';
+    clientId?: string;
+    phone?: string;
+    name?: string;
+  };
+  const mode = body.mode === 'register' ? 'register' : 'login';
+  const result = await issueClientOtp({
+    mode,
+    clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
+    phone: typeof body.phone === 'string' ? body.phone : '',
+    name: typeof body.name === 'string' ? body.name : undefined,
+    clients: clientsStore,
+  });
+  if (!result.ok) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+
+  broadcastSseEvent('otp:updated', { otps: getActivePreviewOtps() }, { adminOnly: true });
+
+  res.json({
+    sent: true,
+    deliveryMode: result.deliveryMode,
+    expiresInSeconds: result.expiresInSeconds,
+    previewOtp: result.previewOtp,
+    clientIdHint: result.clientIdHint,
+    smsGatewayConfigured: hasSmsGatewayConfigured(),
+  });
+});
+
+app.post('/api/auth/client/verify-otp', (req, res) => {
+  const body = req.body as {
+    mode?: 'login' | 'register';
+    clientId?: string;
+    phone?: string;
+    otp?: string;
+  };
+  const mode = body.mode === 'register' ? 'register' : 'login';
+  const result = verifyClientOtp({
+    mode,
+    clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
+    phone: typeof body.phone === 'string' ? body.phone : '',
+    otp: typeof body.otp === 'string' ? body.otp : '',
+    clients: clientsStore,
+  });
+
+  if (!result.ok || !result.client || !result.updatedClients) {
+    res.status(401).json({ error: result.error ?? 'OTP verification failed.' });
+    return;
+  }
+
+  clientsStore = result.updatedClients;
+  saveClientsStore(clientsStore);
+  if (result.isNewClient) {
+    broadcastSseEvent('client:created', result.client, { adminOnly: true });
+  }
+  broadcastSseEvent('otp:updated', { otps: getActivePreviewOtps() }, { adminOnly: true });
+
+  const token = createSessionToken({
+    role: 'client',
+    clientId: result.client.clientId,
+    name: result.client.name,
+    phone: result.client.phone,
+    allowedBlockIds: result.client.allowedBlockIds,
+  });
+
+  res.json({
+    isNewClient: Boolean(result.isNewClient),
+    session: {
+      token,
+      role: 'client',
+      clientId: result.client.clientId,
+      name: result.client.name,
+      phone: result.client.phone,
+      allowedBlockIds: result.client.allowedBlockIds,
+    },
+  });
+});
+
+// Admin Client Management Routes
+app.get('/api/clients', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({
+    clients: clientsStore,
+    otps: getActivePreviewOtps(),
+    smsGatewayConfigured: hasSmsGatewayConfigured(),
+  });
+});
+
+app.post('/api/clients', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const body = req.body as {
+    name?: string;
+    phone?: string;
+    clientId?: string;
+    allowedBlockIds?: string[];
+  };
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 60) : '';
+  const phone = normalizeIndianPhone(typeof body.phone === 'string' ? body.phone : '');
+  if (name.length < 2) {
+    res.status(400).json({ error: 'Enter client name (at least 2 characters).' });
+    return;
+  }
+  if (!phone) {
+    res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number.' });
+    return;
+  }
+  if (clientsStore.some((c) => c.phone === phone)) {
+    res.status(409).json({ error: 'A client with this mobile number already exists.' });
+    return;
+  }
+
+  let clientId =
+    typeof body.clientId === 'string' && body.clientId.trim()
+      ? normalizeClientId(body.clientId)
+      : generateNextClientId(clientsStore);
+  if (clientId.length < 3) {
+    clientId = generateNextClientId(clientsStore);
+  }
+  if (clientsStore.some((c) => c.clientId === clientId)) {
+    res.status(409).json({ error: `Client ID ${clientId} is already in use.` });
+    return;
+  }
+
+  const allowedBlockIds =
+    Array.isArray(body.allowedBlockIds) && body.allowedBlockIds.length > 0
+      ? body.allowedBlockIds.filter((x): x is string => typeof x === 'string')
+      : ['all'];
+
+  const created: StoredClientAccount = {
+    id: randomUUID(),
+    clientId,
+    name,
+    phone,
+    active: true,
+    allowedBlockIds,
+    createdAt: new Date().toISOString(),
+  };
+  clientsStore = [created, ...clientsStore];
+  saveClientsStore(clientsStore);
+  broadcastSseEvent('client:created', created, { adminOnly: true });
+  res.status(201).json({ client: created });
+});
+
+app.patch('/api/clients/:id', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const { id } = req.params;
+  const body = req.body as { active?: boolean; allowedBlockIds?: string[]; name?: string };
+  const idx = clientsStore.findIndex((c) => c.id === id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Client not found.' });
+    return;
+  }
+  const existing = clientsStore[idx];
+  const updated: StoredClientAccount = {
+    ...existing,
+    active: typeof body.active === 'boolean' ? body.active : existing.active,
+    name:
+      typeof body.name === 'string' && body.name.trim().length >= 2
+        ? body.name.trim().slice(0, 60)
+        : existing.name,
+    allowedBlockIds:
+      Array.isArray(body.allowedBlockIds) && body.allowedBlockIds.length > 0
+        ? body.allowedBlockIds.filter((x): x is string => typeof x === 'string')
+        : existing.allowedBlockIds,
+  };
+  clientsStore[idx] = updated;
+  saveClientsStore(clientsStore);
+  res.json({ client: updated });
+});
+
+app.delete('/api/clients/:id', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const { id } = req.params;
+  if (!clientsStore.some((c) => c.id === id)) {
+    res.status(404).json({ error: 'Client not found.' });
+    return;
+  }
+  clientsStore = clientsStore.filter((c) => c.id !== id);
+  saveClientsStore(clientsStore);
+  res.json({ deletedId: id });
+});
+
+// Authenticated Trade Call & Admin Info SSE stream
+app.get('/api/calls/stream', (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  res.write(`event: connected\ndata: ${JSON.stringify({ role: session.role })}\n\n`);
+  authenticatedSseClients.set(res, session);
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': heartbeat\n\n');
+    } catch {
+      clearInterval(heartbeat);
+      authenticatedSseClients.delete(res);
+    }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    authenticatedSseClients.delete(res);
+  });
+});
+
+app.get('/api/blocks', (req, res) => {
+  const session = resolveRequestSession(req);
+  if (!session || session.role === 'admin' || session.allowedBlockIds.includes('all')) {
+    res.json({ blocks: callBlocksStore });
+    return;
+  }
+  res.json({
+    blocks: callBlocksStore.filter((b) => session.allowedBlockIds.includes(b.id)),
+  });
 });
 
 app.post('/api/blocks', (req, res) => {
+  if (!requireAdmin(req, res)) return;
   const body = req.body as Partial<ServerCallBlock>;
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   const description = typeof body.description === 'string' ? body.description.trim().slice(0, 120) : '';
@@ -337,6 +734,7 @@ app.post('/api/blocks', (req, res) => {
 });
 
 app.delete('/api/blocks/:id', (req, res) => {
+  if (!requireAdmin(req, res)) return;
   const { id } = req.params;
   if (callBlocksStore.length <= 1) {
     res.status(400).json({ error: 'At least one Call Block must remain active.' });
@@ -353,14 +751,17 @@ app.delete('/api/blocks/:id', (req, res) => {
   res.json({ deletedId: id });
 });
 
-app.get('/api/calls', (_req, res) => {
-  const sorted = [...tradeCallsStore].sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-  );
+app.get('/api/calls', (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  const sorted = [...tradeCallsStore]
+    .filter((c) => canSessionAccessBlock(session, c.blockId))
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   res.json({ calls: sorted });
 });
 
 app.post('/api/calls', (req, res) => {
+  if (!requireAdmin(req, res)) return;
   const body = req.body as Partial<ServerTradeCall>;
   const kind: TradeCallKind = body.kind === 'info' ? 'info' : 'call';
   const action: TradeCallAction = body.action === 'SELL' ? 'SELL' : 'BUY';
@@ -411,7 +812,7 @@ app.post('/api/calls', (req, res) => {
     };
     tradeCallsStore = [infoItem, ...tradeCallsStore];
     writeCallsStore(tradeCallsStore);
-    broadcastSseEvent('call:created', infoItem);
+    broadcastSseEvent('call:created', infoItem, { blockId: infoItem.blockId });
     res.status(201).json({ call: infoItem });
     return;
   }
@@ -463,12 +864,13 @@ app.post('/api/calls', (req, res) => {
 
   tradeCallsStore = [newCall, ...tradeCallsStore];
   writeCallsStore(tradeCallsStore);
-  broadcastSseEvent('call:created', newCall);
+  broadcastSseEvent('call:created', newCall, { blockId: newCall.blockId });
 
   res.status(201).json({ call: newCall });
 });
 
 app.patch('/api/calls/:id', (req, res) => {
+  if (!requireAdmin(req, res)) return;
   const { id } = req.params;
   const body = req.body as { status?: TradeCallStatus; exitPrice?: number };
   const validStatuses: TradeCallStatus[] = ['Active', 'Target Hit', 'SL Hit', 'Closed'];
@@ -504,21 +906,22 @@ app.patch('/api/calls/:id', (req, res) => {
 
   tradeCallsStore[idx] = updated;
   writeCallsStore(tradeCallsStore);
-  broadcastSseEvent('call:updated', updated);
+  broadcastSseEvent('call:updated', updated, { blockId: updated.blockId });
 
   res.json({ call: updated });
 });
 
 app.delete('/api/calls/:id', (req, res) => {
+  if (!requireAdmin(req, res)) return;
   const { id } = req.params;
-  const exists = tradeCallsStore.some((c) => c.id === id);
-  if (!exists) {
+  const target = tradeCallsStore.find((c) => c.id === id);
+  if (!target) {
     res.status(404).json({ error: 'Trade call not found.' });
     return;
   }
   tradeCallsStore = tradeCallsStore.filter((c) => c.id !== id);
   writeCallsStore(tradeCallsStore);
-  broadcastSseEvent('call:deleted', { id });
+  broadcastSseEvent('call:deleted', { id }, { blockId: target.blockId });
   res.json({ deletedId: id });
 });
 
@@ -603,15 +1006,15 @@ async function startServer() {
     console.log(`BRAHMASTRA server running on http://0.0.0.0:${PORT}`);
     // Warm live NSE/BSE & FII/DII cache immediately on startup
     void getLiveMarketSnapshot(true).then((snapshot) => {
-      if (sseClients.size > 0) {
-        broadcastSseEvent('market:snapshot', snapshot);
+      if (marketSseClients.size > 0) {
+        broadcastMarketSseEvent('market:snapshot', snapshot);
       }
     });
     // Auto-refresh live NSE/BSE quotes every 25s while clients are connected
     setInterval(() => {
-      if (sseClients.size === 0) return;
+      if (marketSseClients.size === 0) return;
       void getLiveMarketSnapshot(true).then((snapshot) => {
-        broadcastSseEvent('market:snapshot', snapshot);
+        broadcastMarketSseEvent('market:snapshot', snapshot);
       });
     }, 25000);
   });

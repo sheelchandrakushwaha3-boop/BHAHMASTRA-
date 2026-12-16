@@ -1,0 +1,529 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { normalizeClientId, normalizeIndianPhone } from './src/utils/authLogic.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DATA_DIR = path.resolve(__dirname, '.data');
+const CLIENTS_FILE = path.join(DATA_DIR, 'clients.json');
+const ADMIN_AUTH_FILE = path.join(DATA_DIR, 'admin-auth.json');
+
+const EPHEMERAL_SESSION_KEY = crypto.randomBytes(32);
+
+function getSessionSecret(): Buffer {
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (envSecret && envSecret.length >= 16) {
+    return crypto.createHash('sha256').update(envSecret).digest();
+  }
+  return EPHEMERAL_SESSION_KEY;
+}
+
+export interface StoredClientAccount {
+  id: string;
+  clientId: string;
+  name: string;
+  phone: string;
+  active: boolean;
+  allowedBlockIds: string[];
+  createdAt: string;
+  lastLoginAt?: string;
+}
+
+export interface SessionPayload {
+  role: 'client' | 'admin';
+  clientId?: string;
+  name: string;
+  phone?: string;
+  allowedBlockIds: string[];
+  exp: number;
+}
+
+interface StoredAdminCredential {
+  salt: string;
+  hash: string;
+  updatedAt: string;
+}
+
+interface PendingOtpRecord {
+  key: string;
+  mode: 'login' | 'register';
+  clientId?: string;
+  name: string;
+  phone: string;
+  salt: string;
+  otpHash: string;
+  previewOtp?: string;
+  deliveryMode: 'sms' | 'preview';
+  expiresAtMs: number;
+  createdAtMs: number;
+  attemptsRemaining: number;
+}
+
+const otpRequestsByPhone = new Map<string, number[]>();
+const pendingOtps = new Map<string, PendingOtpRecord>();
+const adminLoginFailures = new Map<string, number[]>();
+
+function ensureDataDir(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+
+export function loadClientsStore(): StoredClientAccount[] {
+  try {
+    ensureDataDir();
+    if (!fs.existsSync(CLIENTS_FILE)) {
+      fs.writeFileSync(CLIENTS_FILE, '[]', 'utf-8');
+      return [];
+    }
+    const raw = fs.readFileSync(CLIENTS_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed as StoredClientAccount[];
+    }
+  } catch (err) {
+    console.error('Failed to read clients store:', err);
+  }
+  return [];
+}
+
+export function saveClientsStore(clients: StoredClientAccount[]): void {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(CLIENTS_FILE, JSON.stringify(clients, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to write clients store:', err);
+  }
+}
+
+export function generateNextClientId(existing: StoredClientAccount[]): string {
+  let maxNum = 1000;
+  for (const c of existing) {
+    const match = /^BRH-(\d+)$/.exec(c.clientId);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  let candidate = `BRH-${maxNum + 1}`;
+  while (existing.some((c) => c.clientId === candidate)) {
+    maxNum += 1;
+    candidate = `BRH-${maxNum + 1}`;
+  }
+  return candidate;
+}
+
+function loadAdminCredential(): StoredAdminCredential | null {
+  try {
+    if (!fs.existsSync(ADMIN_AUTH_FILE)) return null;
+    const raw = fs.readFileSync(ADMIN_AUTH_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<StoredAdminCredential>;
+    if (typeof parsed.salt === 'string' && typeof parsed.hash === 'string') {
+      return parsed as StoredAdminCredential;
+    }
+  } catch {
+    // Ignore corrupt file
+  }
+  return null;
+}
+
+export function getAdminAuthStatus(): { configured: boolean; usingEnv: boolean } {
+  const envPass = process.env.ADMIN_PASSCODE?.trim();
+  if (envPass && envPass.length > 0) {
+    return { configured: true, usingEnv: true };
+  }
+  const stored = loadAdminCredential();
+  return { configured: Boolean(stored), usingEnv: false };
+}
+
+export function setupInitialAdminPasscode(password: string): { ok: boolean; error?: string } {
+  const status = getAdminAuthStatus();
+  if (status.configured) {
+    return { ok: false, error: 'Admin password is already configured.' };
+  }
+  const trimmed = password.trim();
+  if (trimmed.length < 6 || trimmed.length > 64) {
+    return { ok: false, error: 'Admin password must be 6–64 characters.' };
+  }
+  try {
+    ensureDataDir();
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(trimmed, salt, 64).toString('hex');
+    const payload: StoredAdminCredential = {
+      salt,
+      hash,
+      updatedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(ADMIN_AUTH_FILE, JSON.stringify(payload, null, 2), 'utf-8');
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Failed to save admin password.' };
+  }
+}
+
+export function verifyAdminPasscode(password: string, rateKey: string): { ok: boolean; error?: string } {
+  const now = Date.now();
+  const recentFailures = (adminLoginFailures.get(rateKey) ?? []).filter((t) => now - t < 15 * 60 * 1000);
+  if (recentFailures.length >= 10) {
+    return { ok: false, error: 'Too many login attempts. Please wait 15 minutes.' };
+  }
+
+  const trimmed = password.trim();
+  const envPass = process.env.ADMIN_PASSCODE?.trim();
+  if (envPass && envPass.length > 0) {
+    const a = crypto.createHash('sha256').update(trimmed).digest();
+    const b = crypto.createHash('sha256').update(envPass).digest();
+    if (crypto.timingSafeEqual(a, b)) {
+      adminLoginFailures.delete(rateKey);
+      return { ok: true };
+    }
+    adminLoginFailures.set(rateKey, [...recentFailures, now]);
+    return { ok: false, error: 'Incorrect Admin password.' };
+  }
+
+  const stored = loadAdminCredential();
+  if (!stored) {
+    return { ok: false, error: 'Admin password is not configured yet.' };
+  }
+
+  const derived = crypto.scryptSync(trimmed, stored.salt, 64);
+  const expected = Buffer.from(stored.hash, 'hex');
+  if (derived.length === expected.length && crypto.timingSafeEqual(derived, expected)) {
+    adminLoginFailures.delete(rateKey);
+    return { ok: true };
+  }
+  adminLoginFailures.set(rateKey, [...recentFailures, now]);
+  return { ok: false, error: 'Incorrect Admin password.' };
+}
+
+export function createSessionToken(payload: Omit<SessionPayload, 'exp'>): string {
+  const full: SessionPayload = {
+    ...payload,
+    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+  };
+  const encoded = Buffer.from(JSON.stringify(full), 'utf-8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifySessionToken(
+  token: string | undefined,
+  clients: StoredClientAccount[],
+): SessionPayload | null {
+  if (!token || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(encoded)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig, 'utf-8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf-8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as SessionPayload;
+    if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
+      return null;
+    }
+    if (parsed.role === 'admin') {
+      return parsed;
+    }
+    if (parsed.role === 'client' && parsed.clientId) {
+      const client = clients.find((c) => c.clientId === parsed.clientId);
+      if (!client || !client.active) {
+        return null;
+      }
+      return {
+        ...parsed,
+        name: client.name,
+        phone: client.phone,
+        allowedBlockIds: client.allowedBlockIds,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function extractBearerToken(authHeader: string | undefined): string | undefined {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return undefined;
+  return authHeader.slice(7).trim() || undefined;
+}
+
+async function sendSmsOtpViaFast2Sms(phone: string, otp: string): Promise<boolean> {
+  const apiKey = process.env.FAST2SMS_API_KEY?.trim();
+  if (!apiKey) return false;
+  try {
+    const res = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+      method: 'POST',
+      headers: {
+        authorization: apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        route: 'otp',
+        variables_values: otp,
+        numbers: phone,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export function hasSmsGatewayConfigured(): boolean {
+  const key = process.env.FAST2SMS_API_KEY?.trim();
+  return Boolean(key && key.length > 0);
+}
+
+export async function issueClientOtp(params: {
+  mode: 'login' | 'register';
+  clientId?: string;
+  phone: string;
+  name?: string;
+  clients: StoredClientAccount[];
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  deliveryMode?: 'sms' | 'preview';
+  expiresInSeconds?: number;
+  previewOtp?: string;
+  clientIdHint?: string;
+}> {
+  const normalizedPhone = normalizeIndianPhone(params.phone);
+  if (!normalizedPhone) {
+    return { ok: false, error: 'Enter a valid 10-digit Indian mobile number.' };
+  }
+
+  const now = Date.now();
+  const windowHits = (otpRequestsByPhone.get(normalizedPhone) ?? []).filter((t) => now - t < 15 * 60 * 1000);
+  if (windowHits.length >= 5) {
+    return { ok: false, error: 'Too many OTP requests for this number. Try again in 15 minutes.' };
+  }
+  const lastHit = windowHits[windowHits.length - 1];
+  if (lastHit && now - lastHit < 15 * 1000) {
+    return { ok: false, error: 'Please wait 15 seconds before requesting another OTP.' };
+  }
+
+  let resolvedClientId: string | undefined;
+  let resolvedName = (params.name ?? '').trim().slice(0, 60);
+
+  if (params.mode === 'login') {
+    const cid = normalizeClientId(params.clientId ?? '');
+    if (!cid || cid.length < 3) {
+      return { ok: false, error: 'Enter a valid Client ID (e.g. BRH-1001).' };
+    }
+    const existing = params.clients.find(
+      (c) => c.clientId === cid && c.phone === normalizedPhone && c.active,
+    );
+    if (!existing) {
+      return {
+        ok: false,
+        error: 'Invalid Client ID or mobile number, or account is inactive.',
+      };
+    }
+    resolvedClientId = existing.clientId;
+    resolvedName = existing.name;
+  } else {
+    const existingByPhone = params.clients.find((c) => c.phone === normalizedPhone);
+    if (existingByPhone) {
+      if (!existingByPhone.active) {
+        return { ok: false, error: 'This mobile number is currently inactive. Contact Admin.' };
+      }
+      resolvedClientId = existingByPhone.clientId;
+      resolvedName = existingByPhone.name;
+    } else if (resolvedName.length < 2) {
+      return { ok: false, error: 'Enter your full name (at least 2 characters) to register.' };
+    }
+  }
+
+  const otp = String(crypto.randomInt(100000, 1000000));
+  const salt = crypto.randomBytes(12).toString('hex');
+  const otpHash = crypto.scryptSync(otp, salt, 32).toString('hex');
+
+  const smsConfigured = hasSmsGatewayConfigured();
+  let deliveryMode: 'sms' | 'preview' = 'preview';
+  if (smsConfigured) {
+    const sent = await sendSmsOtpViaFast2Sms(normalizedPhone, otp);
+    if (!sent) {
+      return { ok: false, error: 'Failed to dispatch SMS OTP. Please try again shortly.' };
+    }
+    deliveryMode = 'sms';
+  }
+
+  const expiresAtMs = now + 5 * 60 * 1000;
+  const key = `${params.mode}:${normalizedPhone}`;
+  pendingOtps.set(key, {
+    key,
+    mode: params.mode,
+    clientId: resolvedClientId,
+    name: resolvedName || 'Brahmastra Client',
+    phone: normalizedPhone,
+    salt,
+    otpHash,
+    previewOtp: deliveryMode === 'preview' ? otp : undefined,
+    deliveryMode,
+    expiresAtMs,
+    createdAtMs: now,
+    attemptsRemaining: 5,
+  });
+
+  otpRequestsByPhone.set(normalizedPhone, [...windowHits, now]);
+
+  return {
+    ok: true,
+    deliveryMode,
+    expiresInSeconds: 300,
+    previewOtp: deliveryMode === 'preview' ? otp : undefined,
+    clientIdHint: resolvedClientId,
+  };
+}
+
+export function verifyClientOtp(params: {
+  mode: 'login' | 'register';
+  clientId?: string;
+  phone: string;
+  otp: string;
+  clients: StoredClientAccount[];
+}): {
+  ok: boolean;
+  error?: string;
+  client?: StoredClientAccount;
+  updatedClients?: StoredClientAccount[];
+  isNewClient?: boolean;
+} {
+  const normalizedPhone = normalizeIndianPhone(params.phone);
+  if (!normalizedPhone) {
+    return { ok: false, error: 'Enter a valid 10-digit Indian mobile number.' };
+  }
+
+  const otpClean = params.otp.replace(/\D/g, '');
+  if (otpClean.length !== 6) {
+    return { ok: false, error: 'Enter the 6-digit OTP.' };
+  }
+
+  const key = `${params.mode}:${normalizedPhone}`;
+  const record = pendingOtps.get(key);
+  if (!record || record.expiresAtMs < Date.now()) {
+    pendingOtps.delete(key);
+    return { ok: false, error: 'OTP expired or not requested. Please request a new OTP.' };
+  }
+
+  if (params.mode === 'login') {
+    const cid = normalizeClientId(params.clientId ?? '');
+    if (!cid || record.clientId !== cid) {
+      return { ok: false, error: 'Client ID does not match the OTP request.' };
+    }
+  }
+
+  if (record.attemptsRemaining <= 0) {
+    pendingOtps.delete(key);
+    return { ok: false, error: 'Too many invalid OTP attempts. Request a new OTP.' };
+  }
+
+  const derived = crypto.scryptSync(otpClean, record.salt, 32);
+  const expected = Buffer.from(record.otpHash, 'hex');
+  if (derived.length !== expected.length || !crypto.timingSafeEqual(derived, expected)) {
+    record.attemptsRemaining -= 1;
+    pendingOtps.set(key, record);
+    return {
+      ok: false,
+      error: `Invalid OTP (${record.attemptsRemaining} attempts remaining).`,
+    };
+  }
+
+  pendingOtps.delete(key);
+  const nowIso = new Date().toISOString();
+
+  if (record.clientId) {
+    const idx = params.clients.findIndex(
+      (c) => c.clientId === record.clientId && c.phone === normalizedPhone,
+    );
+    if (idx === -1 || !params.clients[idx].active) {
+      return { ok: false, error: 'Client account not found or inactive.' };
+    }
+    const updatedClient: StoredClientAccount = {
+      ...params.clients[idx],
+      lastLoginAt: nowIso,
+    };
+    const nextList = [...params.clients];
+    nextList[idx] = updatedClient;
+    return {
+      ok: true,
+      client: updatedClient,
+      updatedClients: nextList,
+      isNewClient: false,
+    };
+  }
+
+  // Register brand-new client after successful OTP verification
+  const newClient: StoredClientAccount = {
+    id: crypto.randomUUID(),
+    clientId: generateNextClientId(params.clients),
+    name: record.name,
+    phone: normalizedPhone,
+    active: true,
+    allowedBlockIds: ['all'],
+    createdAt: nowIso,
+    lastLoginAt: nowIso,
+  };
+  return {
+    ok: true,
+    client: newClient,
+    updatedClients: [newClient, ...params.clients],
+    isNewClient: true,
+  };
+}
+
+export function getActivePreviewOtps(): Array<{
+  clientId: string;
+  phone: string;
+  name: string;
+  otp: string;
+  expiresAt: string;
+  deliveryMode: 'sms' | 'preview';
+}> {
+  const now = Date.now();
+  const list: Array<{
+    clientId: string;
+    phone: string;
+    name: string;
+    otp: string;
+    expiresAt: string;
+    deliveryMode: 'sms' | 'preview';
+  }> = [];
+
+  for (const [k, rec] of pendingOtps.entries()) {
+    if (rec.expiresAtMs < now) {
+      pendingOtps.delete(k);
+      continue;
+    }
+    if (rec.deliveryMode === 'preview' && rec.previewOtp) {
+      list.push({
+        clientId: rec.clientId ?? 'NEW CLIENT',
+        phone: rec.phone,
+        name: rec.name,
+        otp: rec.previewOtp,
+        expiresAt: new Date(rec.expiresAtMs).toISOString(),
+        deliveryMode: rec.deliveryMode,
+      });
+    }
+  }
+  return list;
+}

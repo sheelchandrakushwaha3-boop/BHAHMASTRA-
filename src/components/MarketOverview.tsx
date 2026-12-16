@@ -5,11 +5,13 @@ import {
   ChevronRight,
   ChevronUp,
   Info,
+  Lock,
   Megaphone,
   RefreshCw,
   Search,
   TrendingDown,
   TrendingUp,
+  UserCheck,
 } from 'lucide-react';
 import {
   FII_DII_HISTORY,
@@ -69,6 +71,9 @@ interface MarketOverviewProps {
   onRefreshMarket?: () => void;
   recentCalls?: TradeCall[];
   unreadCallsCount?: number;
+  isAuthenticated?: boolean;
+  clientLabel?: string | null;
+  onOpenLogin?: () => void;
   onOpenCalls?: () => void;
   onOpenExplore: (moduleId: ExploreModuleId) => void;
   onSelectStock: (stock: StockItem) => void;
@@ -87,6 +92,9 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
   onRefreshMarket,
   recentCalls = [],
   unreadCallsCount = 0,
+  isAuthenticated = false,
+  clientLabel = null,
+  onOpenLogin,
   onOpenCalls,
   onOpenExplore,
   onSelectStock,
@@ -511,11 +519,17 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
               <Megaphone className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-bold text-slate-900 truncate">
                   Client Calls &amp; Information
                 </h2>
-                {unreadCallsCount > 0 && (
+                {isAuthenticated && clientLabel && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold">
+                    <UserCheck className="w-3 h-3" />
+                    <span>{clientLabel}</span>
+                  </span>
+                )}
+                {isAuthenticated && unreadCallsCount > 0 && (
                   <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-amber-950 text-[10px] font-bold font-mono tabular-nums leading-none">
                     {unreadCallsCount} new
                   </span>
@@ -527,18 +541,45 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
             </div>
           </div>
 
-          {onOpenCalls && (
+          {!isAuthenticated ? (
             <button
               type="button"
-              onClick={onOpenCalls}
-              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#0F3D8A] hover:bg-[#0A2C66] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              onClick={onOpenLogin ?? onOpenCalls}
+              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#155EEF] hover:bg-[#1049BE] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
             >
-              Open Inbox
+              <Lock className="w-3.5 h-3.5" />
+              <span>Client Login (OTP)</span>
             </button>
+          ) : (
+            onOpenCalls && (
+              <button
+                type="button"
+                onClick={onOpenCalls}
+                className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#0F3D8A] hover:bg-[#0A2C66] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                Open Inbox
+              </button>
+            )
           )}
         </div>
 
-        {recentCalls.length === 0 ? (
+        {!isAuthenticated ? (
+          <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-4 text-xs text-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Lock className="w-4 h-4 text-[#0F3D8A] shrink-0 mt-0.5" />
+              <span>
+                Sign in with your <strong>Client ID</strong>, <strong>Mobile Number &amp; OTP</strong> to view live Trade Calls and Admin Updates.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenLogin ?? onOpenCalls}
+              className="text-[#155EEF] font-semibold hover:underline whitespace-nowrap shrink-0 text-left sm:text-right"
+            >
+              Verify with OTP →
+            </button>
+          </div>
+        ) : recentCalls.length === 0 ? (
           <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-4 text-xs text-slate-600 flex items-center justify-between gap-3">
             <span>No live calls or Admin messages yet. Incoming alerts appear here automatically.</span>
             {onOpenCalls && (

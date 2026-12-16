@@ -13,7 +13,7 @@ import type {
   SmeStockItem,
   StockItem,
   SuperstarInvestorItem,
-} from '../types/market';
+} from '../types/market.ts';
 
 export const INDICES_DATA: IndexQuote[] = [
   {
