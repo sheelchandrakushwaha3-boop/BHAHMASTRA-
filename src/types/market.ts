@@ -247,15 +247,6 @@ export interface ClientAccount {
   lastLoginAt?: string;
 }
 
-export interface OtpLogEntry {
-  clientId: string;
-  phone: string;
-  name: string;
-  otp: string;
-  expiresAt: string;
-  deliveryMode: 'sms' | 'preview';
-}
-
 export interface AuthSession {
   token: string;
   role: 'client' | 'admin';

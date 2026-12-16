@@ -41,7 +41,6 @@ import type {
   ExploreModuleId,
   LiveMarketSnapshot,
   MainTab,
-  OtpLogEntry,
   StockItem,
   TradeCall,
   TradeCallAction,
@@ -130,8 +129,6 @@ export default function App() {
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [clients, setClients] = useState<ClientAccount[]>([]);
-  const [pendingOtps, setPendingOtps] = useState<OtpLogEntry[]>([]);
-  const [smsGatewayConfigured, setSmsGatewayConfigured] = useState(false);
 
   // Live Call Blocks, Trade Calls & Client Notifications state
   const [callBlocks, setCallBlocks] = useState<CallBlock[]>([]);
@@ -200,7 +197,6 @@ export default function App() {
     setAuthSession(null);
     setTradeCalls([]);
     setClients([]);
-    setPendingOtps([]);
     setUnreadCallsCount(0);
     setLiveCallToast(null);
     setLoginNotice(null);
@@ -238,12 +234,8 @@ export default function App() {
       if (clientsRes && clientsRes.ok) {
         const clientData = (await clientsRes.json()) as {
           clients?: ClientAccount[];
-          otps?: OtpLogEntry[];
-          smsGatewayConfigured?: boolean;
         };
         if (Array.isArray(clientData.clients)) setClients(clientData.clients);
-        if (Array.isArray(clientData.otps)) setPendingOtps(clientData.otps);
-        setSmsGatewayConfigured(Boolean(clientData.smsGatewayConfigured));
       }
     } catch {
       // Keep existing state if offline
@@ -257,7 +249,7 @@ export default function App() {
     setLoginModalOpen(false);
     if (meta?.isNewClient && session.clientId) {
       setLoginNotice(
-        `Registration complete! Your permanent Client Login ID is ${session.clientId}. Save it for future OTP logins.`,
+        `Welcome ${session.name}! Your Client Login ID is ${session.clientId}.`,
       );
     } else {
       setLoginNotice(null);
@@ -380,11 +372,6 @@ export default function App() {
           if (payload.id) {
             setCallBlocks((prev) => prev.filter((b) => b.id !== payload.id));
             setSelectedBlockId((prev) => (prev === payload.id ? 'all' : prev));
-          }
-        } else if (eventName === 'otp:updated') {
-          const payload = JSON.parse(rawData) as { otps?: OtpLogEntry[] };
-          if (Array.isArray(payload.otps)) {
-            setPendingOtps(payload.otps);
           }
         } else if (eventName === 'client:created') {
           const client = JSON.parse(rawData) as ClientAccount;
@@ -1030,7 +1017,7 @@ export default function App() {
 
                 {!authSession ? (
                   <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-700 space-y-2">
-                    <p>Sign in with your Client ID, Mobile Number &amp; OTP to view private Trade Call alerts.</p>
+                    <p>Sign in with your Name and Mobile Number to view private Trade Call alerts.</p>
                     <button
                       type="button"
                       onClick={() => {
@@ -1039,7 +1026,7 @@ export default function App() {
                       }}
                       className="w-full py-1.5 rounded-lg bg-[#155EEF] hover:bg-[#1049BE] text-white font-semibold"
                     >
-                      Client Login (OTP)
+                      Client Login
                     </button>
                   </div>
                 ) : (
@@ -1213,8 +1200,6 @@ export default function App() {
               onAuthenticated={handleAuthenticated}
               onLogout={handleLogout}
               clients={clients}
-              pendingOtps={pendingOtps}
-              smsGatewayConfigured={smsGatewayConfigured}
               onCreateClient={handleCreateClient}
               onToggleClientActive={handleToggleClientActive}
               onDeleteClient={handleDeleteClient}

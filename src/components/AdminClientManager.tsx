@@ -11,13 +11,11 @@ import {
   UserX,
   Users,
 } from 'lucide-react';
-import type { ClientAccount, OtpLogEntry } from '../types/market';
+import type { ClientAccount } from '../types/market';
 import { buildClientInviteLink } from '../utils/authLogic';
 
 interface AdminClientManagerProps {
   clients: ClientAccount[];
-  pendingOtps: OtpLogEntry[];
-  smsGatewayConfigured: boolean;
   publicOrigin: string;
   onCreateClient: (payload: {
     name: string;
@@ -30,8 +28,6 @@ interface AdminClientManagerProps {
 
 export const AdminClientManager: React.FC<AdminClientManagerProps> = ({
   clients,
-  pendingOtps,
-  smsGatewayConfigured,
   publicOrigin,
   onCreateClient,
   onToggleClientActive,
@@ -89,11 +85,11 @@ export const AdminClientManager: React.FC<AdminClientManagerProps> = ({
         <div className="flex items-center gap-2">
           <Users className="w-4 h-4 text-[#155EEF]" />
           <h3 className="text-base font-bold text-slate-900">
-            Client Login IDs &amp; OTP Access ({clients.length})
+            Client Login IDs &amp; Access ({clients.length})
           </h3>
         </div>
         <span className="text-xs font-medium text-slate-500">
-          {smsGatewayConfigured ? 'Live SMS OTP Active' : 'Admin & Preview OTP Mode'}
+          Direct Name &amp; Mobile Login
         </span>
       </div>
 
@@ -173,32 +169,10 @@ export const AdminClientManager: React.FC<AdminClientManagerProps> = ({
         )}
       </form>
 
-      {/* Live OTP Queue (Visible when SMS gateway isn't configured) */}
-      {pendingOtps.length > 0 && (
-        <div className="rounded-xl bg-amber-50 border border-amber-200 p-3.5 space-y-2">
-          <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
-            <KeyRound className="w-3.5 h-3.5" />
-            <span>Active Client Verification OTPs</span>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {pendingOtps.map((entry) => (
-              <div
-                key={`${entry.clientId}-${entry.phone}`}
-                className="bg-white border border-amber-300 rounded-lg px-3 py-1.5 text-xs flex items-center gap-2"
-              >
-                <span className="font-semibold text-slate-900">{entry.name}</span>
-                <span className="font-mono text-slate-500">({entry.phone})</span>
-                <span className="font-mono font-bold text-[#0F3D8A]">OTP: {entry.otp}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
       {/* Registered Clients List */}
       {clients.length === 0 ? (
         <div className="py-6 text-center text-xs text-slate-500">
-          No clients added yet. Create a Client ID above or share the app link so clients can register via OTP.
+          No clients added yet. Create a Client ID above or share the app link so clients can login with Name &amp; Mobile Number.
         </div>
       ) : (
         <div className="divide-y divide-slate-100">
@@ -254,7 +228,7 @@ export const AdminClientManager: React.FC<AdminClientManagerProps> = ({
                   </a>
 
                   <a
-                    href={`https://t.me/share/url?url=${encodeURIComponent(inviteUrl)}&text=${encodeURIComponent(`BRAHMASTRA Client ID: ${client.clientId} | Login with Mobile + OTP:`)}`}
+                    href={`https://t.me/share/url?url=${encodeURIComponent(inviteUrl)}&text=${encodeURIComponent(`BRAHMASTRA Client ID: ${client.clientId} | Login with Name & Mobile:`)}`}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="min-h-[32px] px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700 text-xs font-semibold inline-flex items-center gap-1"

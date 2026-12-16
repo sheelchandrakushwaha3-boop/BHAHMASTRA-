@@ -47,23 +47,6 @@ interface StoredAdminCredential {
   updatedAt: string;
 }
 
-interface PendingOtpRecord {
-  key: string;
-  mode: 'login' | 'register';
-  clientId?: string;
-  name: string;
-  phone: string;
-  salt: string;
-  otpHash: string;
-  previewOtp?: string;
-  deliveryMode: 'sms' | 'preview';
-  expiresAtMs: number;
-  createdAtMs: number;
-  attemptsRemaining: number;
-}
-
-const otpRequestsByPhone = new Map<string, number[]>();
-const pendingOtps = new Map<string, PendingOtpRecord>();
 const adminLoginFailures = new Map<string, number[]>();
 
 function ensureDataDir(): void {
@@ -264,232 +247,14 @@ export function extractBearerToken(authHeader: string | undefined): string | und
   return authHeader.slice(7).trim() || undefined;
 }
 
-function cleanSecret(val: string | undefined): string {
-  if (!val) return '';
-  return val
-    .trim()
-    .replace(/^['"]+|['"]+$/g, '')
-    .replace(/^Bearer\s+/i, '')
-    .trim();
-}
-
-function isPlaceholderSecret(val: string | undefined): boolean {
-  const trimmed = cleanSecret(val);
-  if (!trimmed || trimmed.length < 10) return true;
-  return /^(MY_|YOUR_|PLACEHOLDER|DUMMY|TEST_KEY)/i.test(trimmed);
-}
-
-async function sendSmsOtpViaFast2Sms(
-  phone: string,
-  otp: string,
-): Promise<{ sent: boolean; reason?: string }> {
-  const apiKey = cleanSecret(process.env.FAST2SMS_API_KEY);
-  if (!apiKey || isPlaceholderSecret(apiKey)) {
-    return { sent: false, reason: 'FAST2SMS_API_KEY not configured' };
-  }
-
-  const attemptSend = async (body: Record<string, string>) => {
-    const res = await fetch('https://www.fast2sms.com/dev/bulkV2', {
-      method: 'POST',
-      headers: {
-        authorization: apiKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(8000),
-    });
-    if (res.ok) {
-      return { ok: true as const, status: res.status, detail: '' };
-    }
-    let detail = `HTTP ${res.status}`;
-    try {
-      const errJson = (await res.json()) as { message?: string; status_code?: number };
-      if (errJson?.message) {
-        detail = `${errJson.message} (${errJson.status_code ?? res.status})`;
-      }
-    } catch {
-      // Ignore non-JSON body
-    }
-    return { ok: false as const, status: res.status, detail };
-  };
-
-  try {
-    const primary = await attemptSend({
-      route: 'otp',
-      variables_values: otp,
-      numbers: phone,
-    });
-    if (primary.ok) return { sent: true };
-
-    // If Fast2SMS rejects legacy 'otp' route (400/404), try Quick SMS route ('q') as fallback
-    if (primary.status === 400 || primary.status === 404) {
-      const quick = await attemptSend({
-        route: 'q',
-        message: `Your BRAHMASTRA verification OTP is ${otp}. Valid for 5 minutes.`,
-        numbers: phone,
-      });
-      if (quick.ok) return { sent: true };
-      console.error(`Fast2SMS rejected (${quick.status}):`, quick.detail);
-      return { sent: false, reason: quick.detail };
-    }
-
-    console.error(`Fast2SMS rejected (${primary.status}):`, primary.detail);
-    return { sent: false, reason: primary.detail };
-  } catch (err) {
-    console.error('Fast2SMS request failed:', err instanceof Error ? err.message : 'unknown error');
-    return { sent: false, reason: 'SMS gateway timeout or network error' };
-  }
-}
-
-export function hasSmsGatewayConfigured(): boolean {
-  return !isPlaceholderSecret(process.env.FAST2SMS_API_KEY);
-}
-
-export async function issueClientOtp(params: {
-  mode: 'login' | 'register';
-  clientId?: string;
-  phone: string;
+export function authenticateClientDirect(params: {
   name?: string;
-  clients: StoredClientAccount[];
-}): Promise<{
-  ok: boolean;
-  error?: string;
-  deliveryMode?: 'sms' | 'preview';
-  expiresInSeconds?: number;
-  previewOtp?: string;
-  clientIdHint?: string;
-  smsFallbackReason?: string;
-}> {
-  const normalizedPhone = normalizeIndianPhone(params.phone);
-  if (!normalizedPhone) {
-    return {
-      ok: false,
-      error: 'Enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).',
-    };
-  }
-
-  const now = Date.now();
-  const windowHits = (otpRequestsByPhone.get(normalizedPhone) ?? []).filter((t) => now - t < 15 * 60 * 1000);
-  if (windowHits.length >= 10) {
-    return { ok: false, error: 'Too many OTP requests for this number. Try again in 15 minutes.' };
-  }
-  const lastHit = windowHits[windowHits.length - 1];
-  if (lastHit && now - lastHit < 3 * 1000) {
-    return { ok: false, error: 'Please wait a moment before requesting another OTP.' };
-  }
-
-  let resolvedClientId: string | undefined;
-  let resolvedName = (params.name ?? '').trim().slice(0, 60);
-
-  if (params.mode === 'login') {
-    const rawCid = (params.clientId ?? '').trim();
-    const cid = rawCid ? normalizeClientId(rawCid) : '';
-    if (rawCid && cid.length < 3) {
-      return { ok: false, error: 'Enter a valid Client ID (e.g. BRH-1001) or leave Client ID blank.' };
-    }
-
-    if (cid) {
-      const byCid = params.clients.find((c) => c.clientId === cid);
-      if (!byCid) {
-        return {
-          ok: false,
-          error: 'Client ID not found. Leave Client ID blank to login with Mobile Number.',
-        };
-      }
-      if (byCid.phone !== normalizedPhone) {
-        return {
-          ok: false,
-          error: 'This mobile number does not match that Client ID.',
-        };
-      }
-      if (!byCid.active) {
-        return { ok: false, error: 'This client account is currently inactive. Contact Admin.' };
-      }
-      resolvedClientId = byCid.clientId;
-      resolvedName = byCid.name;
-    } else {
-      const existingByPhone = params.clients.find((c) => c.phone === normalizedPhone);
-      if (existingByPhone) {
-        if (!existingByPhone.active) {
-          return { ok: false, error: 'This mobile number is currently inactive. Contact Admin.' };
-        }
-        resolvedClientId = existingByPhone.clientId;
-        resolvedName = existingByPhone.name;
-      } else {
-        // Auto-onboard new verified Indian mobile numbers without requiring pre-created Client ID
-        resolvedClientId = undefined;
-        resolvedName = resolvedName.length >= 2 ? resolvedName : 'Brahmastra Client';
-      }
-    }
-  } else {
-    const existingByPhone = params.clients.find((c) => c.phone === normalizedPhone);
-    if (existingByPhone) {
-      if (!existingByPhone.active) {
-        return { ok: false, error: 'This mobile number is currently inactive. Contact Admin.' };
-      }
-      resolvedClientId = existingByPhone.clientId;
-      resolvedName = existingByPhone.name;
-    } else if (resolvedName.length === 1) {
-      return { ok: false, error: 'Enter your full name (at least 2 characters) or leave it blank.' };
-    } else if (resolvedName.length === 0) {
-      resolvedName = 'Brahmastra Client';
-    }
-  }
-
-  const otp = String(crypto.randomInt(100000, 1000000));
-  const salt = crypto.randomBytes(12).toString('hex');
-  const otpHash = crypto.scryptSync(otp, salt, 32).toString('hex');
-
-  const smsConfigured = hasSmsGatewayConfigured();
-  let deliveryMode: 'sms' | 'preview' = 'preview';
-  let smsFallbackReason: string | undefined;
-  if (smsConfigured) {
-    const smsResult = await sendSmsOtpViaFast2Sms(normalizedPhone, otp);
-    if (smsResult.sent) {
-      deliveryMode = 'sms';
-    } else {
-      deliveryMode = 'preview';
-      smsFallbackReason = smsResult.reason;
-    }
-  }
-
-  const expiresAtMs = now + 5 * 60 * 1000;
-  const key = `${params.mode}:${normalizedPhone}`;
-  pendingOtps.set(key, {
-    key,
-    mode: params.mode,
-    clientId: resolvedClientId,
-    name: resolvedName || 'Brahmastra Client',
-    phone: normalizedPhone,
-    salt,
-    otpHash,
-    previewOtp: deliveryMode === 'preview' ? otp : undefined,
-    deliveryMode,
-    expiresAtMs,
-    createdAtMs: now,
-    attemptsRemaining: 5,
-  });
-
-  otpRequestsByPhone.set(normalizedPhone, [...windowHits, now]);
-
-  return {
-    ok: true,
-    deliveryMode,
-    expiresInSeconds: 300,
-    previewOtp: deliveryMode === 'preview' ? otp : undefined,
-    clientIdHint: resolvedClientId,
-    smsFallbackReason,
-  };
-}
-
-export function verifyClientOtp(params: {
-  mode: 'login' | 'register';
-  clientId?: string;
   phone: string;
-  otp: string;
+  clientId?: string;
   clients: StoredClientAccount[];
 }): {
   ok: boolean;
+  status?: number;
   error?: string;
   client?: StoredClientAccount;
   updatedClients?: StoredClientAccount[];
@@ -499,57 +264,43 @@ export function verifyClientOtp(params: {
   if (!normalizedPhone) {
     return {
       ok: false,
+      status: 400,
       error: 'Enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).',
     };
   }
 
-  const otpClean = params.otp.replace(/\D/g, '');
-  if (otpClean.length !== 6) {
-    return { ok: false, error: 'Enter the 6-digit OTP.' };
-  }
-
-  const key = `${params.mode}:${normalizedPhone}`;
-  const record = pendingOtps.get(key);
-  if (!record || record.expiresAtMs < Date.now()) {
-    pendingOtps.delete(key);
-    return { ok: false, error: 'OTP expired or not requested. Please request a new OTP.' };
-  }
-
-  if (params.mode === 'login') {
-    const cid = normalizeClientId(params.clientId ?? '');
-    if (cid && record.clientId !== cid) {
-      return { ok: false, error: 'Client ID does not match the OTP request.' };
-    }
-  }
-
-  if (record.attemptsRemaining <= 0) {
-    pendingOtps.delete(key);
-    return { ok: false, error: 'Too many invalid OTP attempts. Request a new OTP.' };
-  }
-
-  const derived = crypto.scryptSync(otpClean, record.salt, 32);
-  const expected = Buffer.from(record.otpHash, 'hex');
-  if (derived.length !== expected.length || !crypto.timingSafeEqual(derived, expected)) {
-    record.attemptsRemaining -= 1;
-    pendingOtps.set(key, record);
-    return {
-      ok: false,
-      error: `Invalid OTP (${record.attemptsRemaining} attempts remaining).`,
-    };
-  }
-
-  pendingOtps.delete(key);
+  const trimmedName = (params.name ?? '').trim().slice(0, 60);
+  const rawCid = (params.clientId ?? '').trim();
+  const cid = rawCid ? normalizeClientId(rawCid) : '';
   const nowIso = new Date().toISOString();
 
-  if (record.clientId) {
-    const idx = params.clients.findIndex(
-      (c) => c.clientId === record.clientId && c.phone === normalizedPhone,
-    );
-    if (idx === -1 || !params.clients[idx].active) {
-      return { ok: false, error: 'Client account not found or inactive.' };
+  if (cid) {
+    const idx = params.clients.findIndex((c) => c.clientId === cid);
+    if (idx === -1) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Client ID not found. Leave Client ID blank to login with Name & Mobile Number.',
+      };
+    }
+    const existing = params.clients[idx];
+    if (existing.phone !== normalizedPhone) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'This mobile number does not match that Client ID.',
+      };
+    }
+    if (!existing.active) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'This client account is currently blocked. Contact Admin.',
+      };
     }
     const updatedClient: StoredClientAccount = {
-      ...params.clients[idx],
+      ...existing,
+      name: trimmedName.length >= 2 ? trimmedName : existing.name,
       lastLoginAt: nowIso,
     };
     const nextList = [...params.clients];
@@ -562,58 +313,54 @@ export function verifyClientOtp(params: {
     };
   }
 
-  // Register brand-new client after successful OTP verification
+  const existingIdx = params.clients.findIndex((c) => c.phone === normalizedPhone);
+  if (existingIdx !== -1) {
+    const existing = params.clients[existingIdx];
+    if (!existing.active) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'This mobile number is currently blocked. Contact Admin.',
+      };
+    }
+    const updatedClient: StoredClientAccount = {
+      ...existing,
+      name: trimmedName.length >= 2 ? trimmedName : existing.name,
+      lastLoginAt: nowIso,
+    };
+    const nextList = [...params.clients];
+    nextList[existingIdx] = updatedClient;
+    return {
+      ok: true,
+      client: updatedClient,
+      updatedClients: nextList,
+      isNewClient: false,
+    };
+  }
+
+  if (trimmedName.length < 2) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Enter your name (at least 2 characters) and mobile number to login.',
+    };
+  }
+
   const newClient: StoredClientAccount = {
     id: crypto.randomUUID(),
     clientId: generateNextClientId(params.clients),
-    name: record.name,
+    name: trimmedName,
     phone: normalizedPhone,
     active: true,
     allowedBlockIds: ['all'],
     createdAt: nowIso,
     lastLoginAt: nowIso,
   };
+
   return {
     ok: true,
     client: newClient,
     updatedClients: [newClient, ...params.clients],
     isNewClient: true,
   };
-}
-
-export function getActivePreviewOtps(): Array<{
-  clientId: string;
-  phone: string;
-  name: string;
-  otp: string;
-  expiresAt: string;
-  deliveryMode: 'sms' | 'preview';
-}> {
-  const now = Date.now();
-  const list: Array<{
-    clientId: string;
-    phone: string;
-    name: string;
-    otp: string;
-    expiresAt: string;
-    deliveryMode: 'sms' | 'preview';
-  }> = [];
-
-  for (const [k, rec] of pendingOtps.entries()) {
-    if (rec.expiresAtMs < now) {
-      pendingOtps.delete(k);
-      continue;
-    }
-    if (rec.deliveryMode === 'preview' && rec.previewOtp) {
-      list.push({
-        clientId: rec.clientId ?? 'NEW CLIENT',
-        phone: rec.phone,
-        name: rec.name,
-        otp: rec.previewOtp,
-        expiresAt: new Date(rec.expiresAtMs).toISOString(),
-        deliveryMode: rec.deliveryMode,
-      });
-    }
-  }
-  return list;
 }

@@ -24,7 +24,6 @@ import type {
   AuthSession,
   CallBlock,
   ClientAccount,
-  OtpLogEntry,
   TradeCall,
   TradeCallAction,
   TradeCallKind,
@@ -62,8 +61,6 @@ interface TradeCallsViewProps {
   onAuthenticated: (session: AuthSession, meta?: { isNewClient?: boolean }) => void;
   onLogout: () => void;
   clients: ClientAccount[];
-  pendingOtps: OtpLogEntry[];
-  smsGatewayConfigured: boolean;
   onCreateClient: (payload: {
     name: string;
     phone: string;
@@ -164,8 +161,6 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
   onAuthenticated,
   onLogout,
   clients,
-  pendingOtps,
-  smsGatewayConfigured,
   onCreateClient,
   onToggleClientActive,
   onDeleteClient,
@@ -500,7 +495,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
               <div className="text-xs text-slate-500">
                 {authSession.role === 'admin'
                   ? 'Full broadcast & Client ID management unlocked'
-                  : `OTP verified (${authSession.phone}) · Live Trade Calls active`}
+                  : `Mobile verified (${authSession.phone}) · Live Trade Calls active`}
               </div>
             </div>
           </div>
@@ -1071,12 +1066,10 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
         </section>
       )}
 
-      {/* Admin Desk: Client Login IDs & OTP Manager */}
+      {/* Admin Desk: Client Login IDs Manager */}
       {roleView === 'admin' && isAdminAuthenticated && (
         <AdminClientManager
           clients={clients}
-          pendingOtps={pendingOtps}
-          smsGatewayConfigured={smsGatewayConfigured}
           publicOrigin={publicOrigin}
           onCreateClient={onCreateClient}
           onToggleClientActive={onToggleClientActive}

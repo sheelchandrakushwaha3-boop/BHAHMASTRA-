@@ -1,46 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { issueClientOtp, verifyClientOtp, type StoredClientAccount } from './serverAuth.ts';
+import { authenticateClientDirect, type StoredClientAccount } from './serverAuth.ts';
 
-test('mobile-only OTP login on empty store issues OTP and auto-creates BRH-1001', async () => {
+test('new client logs in directly with Name and Mobile Number and receives BRH-1001', () => {
   const clients: StoredClientAccount[] = [];
-  const issued = await issueClientOtp({
-    mode: 'login',
+  const res = authenticateClientDirect({
+    name: 'Rahul Sharma',
     phone: '+91 98765 00001',
     clients,
   });
 
-  assert.equal(issued.ok, true);
-  assert.equal(issued.deliveryMode, 'preview');
-  assert.ok(issued.previewOtp && issued.previewOtp.length === 6);
-
-  const verified = verifyClientOtp({
-    mode: 'login',
-    phone: '9876500001',
-    otp: issued.previewOtp,
-    clients,
-  });
-
-  assert.equal(verified.ok, true);
-  assert.equal(verified.isNewClient, true);
-  assert.equal(verified.client?.clientId, 'BRH-1001');
-  assert.equal(verified.client?.phone, '9876500001');
+  assert.equal(res.ok, true);
+  assert.equal(res.isNewClient, true);
+  assert.equal(res.client?.clientId, 'BRH-1001');
+  assert.equal(res.client?.name, 'Rahul Sharma');
+  assert.equal(res.client?.phone, '9876500001');
 });
 
-test('explicit wrong Client ID still rejects clearly', async () => {
-  const clients: StoredClientAccount[] = [];
-  const issued = await issueClientOtp({
-    mode: 'login',
-    clientId: 'BRH-9999',
-    phone: '9876500002',
-    clients,
-  });
-
-  assert.equal(issued.ok, false);
-  assert.match(issued.error ?? '', /Client ID not found/i);
-});
-
-test('matching Client ID and mobile logs in existing active client', async () => {
+test('existing active client logs back in directly by Mobile Number without duplicating', () => {
   const clients: StoredClientAccount[] = [
     {
       id: 'id-1',
@@ -53,31 +30,19 @@ test('matching Client ID and mobile logs in existing active client', async () =>
     },
   ];
 
-  const issued = await issueClientOtp({
-    mode: 'login',
-    clientId: 'brh-1005',
+  const res = authenticateClientDirect({
+    name: 'Amit Patel',
     phone: '9876500003',
     clients,
   });
 
-  assert.equal(issued.ok, true);
-  assert.equal(issued.clientIdHint, 'BRH-1005');
-  assert.ok(issued.previewOtp);
-
-  const verified = verifyClientOtp({
-    mode: 'login',
-    clientId: 'BRH-1005',
-    phone: '9876500003',
-    otp: issued.previewOtp,
-    clients,
-  });
-
-  assert.equal(verified.ok, true);
-  assert.equal(verified.isNewClient, false);
-  assert.equal(verified.client?.clientId, 'BRH-1005');
+  assert.equal(res.ok, true);
+  assert.equal(res.isNewClient, false);
+  assert.equal(res.client?.clientId, 'BRH-1005');
+  assert.equal(res.updatedClients?.length, 1);
 });
 
-test('inactive or blocked client is denied OTP', async () => {
+test('blocked client is rejected cleanly', () => {
   const clients: StoredClientAccount[] = [
     {
       id: 'id-2',
@@ -90,12 +55,29 @@ test('inactive or blocked client is denied OTP', async () => {
     },
   ];
 
-  const issued = await issueClientOtp({
-    mode: 'login',
+  const res = authenticateClientDirect({
+    name: 'Blocked User',
     phone: '9876500004',
     clients,
   });
 
-  assert.equal(issued.ok, false);
-  assert.match(issued.error ?? '', /inactive/i);
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 403);
+  assert.match(res.error ?? '', /blocked/i);
+});
+
+test('invalid mobile number or short name is rejected clearly', () => {
+  const badPhone = authenticateClientDirect({
+    name: 'Rahul',
+    phone: '12345',
+    clients: [],
+  });
+  assert.equal(badPhone.ok, false);
+
+  const badName = authenticateClientDirect({
+    name: 'A',
+    phone: '9876500009',
+    clients: [],
+  });
+  assert.equal(badName.ok, false);
 });

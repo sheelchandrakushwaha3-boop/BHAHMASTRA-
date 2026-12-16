@@ -7,18 +7,15 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { getCachedMarketSnapshot, getLiveMarketSnapshot } from './serverMarketFeed.ts';
 import {
+  authenticateClientDirect,
   createSessionToken,
   extractBearerToken,
   generateNextClientId,
-  getActivePreviewOtps,
   getAdminAuthStatus,
-  hasSmsGatewayConfigured,
-  issueClientOtp,
   loadClientsStore,
   saveClientsStore,
   setupInitialAdminPasscode,
   verifyAdminPasscode,
-  verifyClientOtp,
   verifySessionToken,
   type SessionPayload,
   type StoredClientAccount,
@@ -477,57 +474,21 @@ app.post('/api/auth/admin/login', (req, res) => {
   });
 });
 
-app.post('/api/auth/client/request-otp', async (req, res) => {
+app.post('/api/auth/client/login', (req, res) => {
   const body = req.body as {
-    mode?: 'login' | 'register';
-    clientId?: string;
-    phone?: string;
     name?: string;
-  };
-  const mode = body.mode === 'register' ? 'register' : 'login';
-  const result = await issueClientOtp({
-    mode,
-    clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
-    phone: typeof body.phone === 'string' ? body.phone : '',
-    name: typeof body.name === 'string' ? body.name : undefined,
-    clients: clientsStore,
-  });
-  if (!result.ok) {
-    res.status(400).json({ error: result.error });
-    return;
-  }
-
-  broadcastSseEvent('otp:updated', { otps: getActivePreviewOtps() }, { adminOnly: true });
-
-  res.json({
-    sent: true,
-    deliveryMode: result.deliveryMode,
-    expiresInSeconds: result.expiresInSeconds,
-    previewOtp: result.previewOtp,
-    clientIdHint: result.clientIdHint,
-    smsFallbackReason: result.smsFallbackReason,
-    smsGatewayConfigured: hasSmsGatewayConfigured(),
-  });
-});
-
-app.post('/api/auth/client/verify-otp', (req, res) => {
-  const body = req.body as {
-    mode?: 'login' | 'register';
-    clientId?: string;
     phone?: string;
-    otp?: string;
+    clientId?: string;
   };
-  const mode = body.mode === 'register' ? 'register' : 'login';
-  const result = verifyClientOtp({
-    mode,
-    clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
+  const result = authenticateClientDirect({
+    name: typeof body.name === 'string' ? body.name : undefined,
     phone: typeof body.phone === 'string' ? body.phone : '',
-    otp: typeof body.otp === 'string' ? body.otp : '',
+    clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
     clients: clientsStore,
   });
 
   if (!result.ok || !result.client || !result.updatedClients) {
-    res.status(401).json({ error: result.error ?? 'OTP verification failed.' });
+    res.status(result.status ?? 400).json({ error: result.error ?? 'Client login failed.' });
     return;
   }
 
@@ -536,7 +497,6 @@ app.post('/api/auth/client/verify-otp', (req, res) => {
   if (result.isNewClient) {
     broadcastSseEvent('client:created', result.client, { adminOnly: true });
   }
-  broadcastSseEvent('otp:updated', { otps: getActivePreviewOtps() }, { adminOnly: true });
 
   const token = createSessionToken({
     role: 'client',
@@ -564,8 +524,6 @@ app.get('/api/clients', (req, res) => {
   if (!requireAdmin(req, res)) return;
   res.json({
     clients: clientsStore,
-    otps: getActivePreviewOtps(),
-    smsGatewayConfigured: hasSmsGatewayConfigured(),
   });
 });
 
