@@ -258,7 +258,7 @@ export const ClientDownloadLinkBar: React.FC<ClientDownloadLinkBarProps> = ({
               : 'Share Client App Link & Mobile Install'}
           </div>
           <p className={`text-xs leading-relaxed ${highlightInstall ? 'text-blue-100' : 'text-slate-500'}`}>
-            Send this link to clients on WhatsApp or Telegram. On mobile, clients open it, install the app (or use <strong>Make .APK</strong>), and log in with <strong>Mobile Number + OTP</strong> to read live Admin Calls.
+            Send this link to clients on WhatsApp or Telegram. On mobile, clients open it, install the app (or use <strong>Make .APK</strong>), and log in with <strong>Mobile Number + Email ID</strong> to read live Admin Calls.
             {isDevPreview ? ' Publish the app first so clients can open it without Google sign-in.' : ''}
           </p>
         </div>
@@ -286,7 +286,7 @@ export const ClientDownloadLinkBar: React.FC<ClientDownloadLinkBarProps> = ({
         </div>
 
         <a
-          href={`https://wa.me/?text=${encodeURIComponent(`BRAHMASTRA Live Trade Calls App\nOpen link on mobile, install the app, and login with your Mobile Number & OTP to get live Admin calls:\n${shareUrl}`)}`}
+          href={`https://wa.me/?text=${encodeURIComponent(`BRAHMASTRA Live Trade Calls App\nOpen link on mobile, install the app, and login with your Mobile Number & Email ID to get live Admin calls:\n${shareUrl}`)}`}
           target="_blank"
           rel="noopener noreferrer"
           className="min-h-[38px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
@@ -362,7 +362,7 @@ export const ClientMobileInstallBanner: React.FC<ClientMobileInstallBannerProps>
               Download BRAHMASTRA Mobile App
             </div>
             <p className="text-xs text-blue-100 mt-0.5 leading-relaxed">
-              Step 1: Install this app on your phone (if opened inside WhatsApp, tap <strong>⋮ → Open in Chrome</strong>). Step 2: Login below using your <strong>Mobile Number</strong> &amp; <strong>OTP</strong>.
+              Step 1: Install this app on your phone (if opened inside WhatsApp, tap <strong>⋮ → Open in Chrome</strong>). Step 2: Login below using your <strong>Mobile Number</strong> &amp; <strong>Email ID</strong>.
             </p>
           </div>
         </div>
@@ -400,14 +400,14 @@ export const ClientMobileInstallBanner: React.FC<ClientMobileInstallBannerProps>
               <div className="font-bold text-amber-300">iPhone / iPad Install Steps:</div>
               <p>1. Tap the <strong>Share</strong> icon at the bottom of Safari.</p>
               <p>2. Tap <strong>Add to Home Screen</strong> → <strong>Add</strong>.</p>
-              <p>3. Open the BRAHMASTRA icon from your home screen and login with Mobile Number + OTP.</p>
+              <p>3. Open the BRAHMASTRA icon from your home screen and login with Mobile Number + Email ID.</p>
             </>
           ) : (
             <>
               <div className="font-bold text-amber-300">Android Mobile Install Steps:</div>
               <p>1. If opened inside WhatsApp, tap <strong>⋮</strong> → <strong>Open in Chrome</strong>.</p>
               <p>2. Tap Chrome menu (<strong>⋮</strong>) → <strong>Install app</strong> or <strong>Add to Home screen</strong>.</p>
-              <p>3. Open BRAHMASTRA from your phone home screen and login with Mobile Number + OTP.</p>
+              <p>3. Open BRAHMASTRA from your phone home screen and login with Mobile Number + Email ID.</p>
             </>
           )}
         </div>

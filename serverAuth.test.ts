@@ -1,121 +1,87 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  clearOtpStoreForTests,
-  listPendingOtpRequests,
-  requestClientOtp,
-  verifyClientOtpAndLogin,
-  type StoredClientAccount,
-} from './serverAuth.ts';
+import { authenticateClientDirect, type StoredClientAccount } from './serverAuth.ts';
 
-test('OTP request creates admin pending WhatsApp OTP and valid verification creates BRH-1001', async () => {
-  clearOtpStoreForTests();
+test('new client logs in directly with Mobile Number and Email ID and receives BRH-1001', () => {
   const clients: StoredClientAccount[] = [];
-
-  const reqRes = await requestClientOtp({
+  const res = authenticateClientDirect({
     phone: '+91 98765 00001',
-    name: 'Rahul Sharma',
-    clients,
-    skipSmsForTest: true,
-    fixedOtpForTest: '482910',
-  });
-
-  assert.equal(reqRes.ok, true);
-  assert.equal(reqRes.delivery, 'whatsapp_admin');
-  assert.equal(reqRes.maskedPhone, '98XXXXXX01');
-  assert.equal(reqRes.adminPendingOtp?.otp, '482910');
-
-  const pending = listPendingOtpRequests(clients);
-  assert.equal(pending.length, 1);
-  assert.equal(pending[0]?.otp, '482910');
-
-  // Wrong OTP is rejected
-  const wrongRes = verifyClientOtpAndLogin({
-    phone: '9876500001',
-    otp: '111111',
+    email: 'Rahul.Sharma@Gmail.com',
     clients,
   });
-  assert.equal(wrongRes.ok, false);
-  assert.equal(wrongRes.status, 401);
-  assert.match(wrongRes.error ?? '', /attempt/i);
 
-  // Correct OTP logs client in and clears pending OTP
-  const verifyRes = verifyClientOtpAndLogin({
-    phone: '9876500001',
-    otp: '482910',
-    clients,
-  });
-  assert.equal(verifyRes.ok, true);
-  assert.equal(verifyRes.isNewClient, true);
-  assert.equal(verifyRes.client?.clientId, 'BRH-1001');
-  assert.equal(verifyRes.client?.name, 'Rahul Sharma');
-  assert.equal(verifyRes.client?.phone, '9876500001');
-  assert.equal(listPendingOtpRequests(verifyRes.updatedClients ?? []).length, 0);
-
-  // Replaying same OTP fails
-  const replayRes = verifyClientOtpAndLogin({
-    phone: '9876500001',
-    otp: '482910',
-    clients: verifyRes.updatedClients ?? [],
-  });
-  assert.equal(replayRes.ok, false);
+  assert.equal(res.ok, true);
+  assert.equal(res.isNewClient, true);
+  assert.equal(res.client?.clientId, 'BRH-1001');
+  assert.equal(res.client?.name, 'Rahul Sharma');
+  assert.equal(res.client?.phone, '9876500001');
+  assert.equal(res.client?.email, 'rahul.sharma@gmail.com');
 });
 
-test('resend cooldown blocks spamming OTP within 30 seconds', async () => {
-  clearOtpStoreForTests();
-  const first = await requestClientOtp({
-    phone: '9876500002',
-    clients: [],
-    skipSmsForTest: true,
-  });
-  assert.equal(first.ok, true);
+test('existing active client logs back in directly by Mobile Number and Email ID without duplicating', () => {
+  const clients: StoredClientAccount[] = [
+    {
+      id: 'id-1',
+      clientId: 'BRH-1005',
+      name: 'Amit Patel',
+      phone: '9876500003',
+      email: 'old@gmail.com',
+      active: true,
+      allowedBlockIds: ['all'],
+      createdAt: '2026-12-01T00:00:00.000Z',
+    },
+  ];
 
-  const second = await requestClientOtp({
-    phone: '9876500002',
-    clients: [],
-    skipSmsForTest: true,
+  const res = authenticateClientDirect({
+    phone: '9876500003',
+    email: 'amit.patel@gmail.com',
+    clients,
   });
-  assert.equal(second.ok, false);
-  assert.equal(second.status, 429);
+
+  assert.equal(res.ok, true);
+  assert.equal(res.isNewClient, false);
+  assert.equal(res.client?.clientId, 'BRH-1005');
+  assert.equal(res.client?.email, 'amit.patel@gmail.com');
+  assert.equal(res.updatedClients?.length, 1);
 });
 
-test('blocked client is rejected on OTP request', async () => {
-  clearOtpStoreForTests();
+test('blocked client is rejected cleanly', () => {
   const clients: StoredClientAccount[] = [
     {
       id: 'id-2',
       clientId: 'BRH-1006',
       name: 'Blocked User',
       phone: '9876500004',
+      email: 'blocked@gmail.com',
       active: false,
       allowedBlockIds: ['all'],
       createdAt: '2026-12-01T00:00:00.000Z',
     },
   ];
 
-  const res = await requestClientOtp({
+  const res = authenticateClientDirect({
     phone: '9876500004',
+    email: 'blocked@gmail.com',
     clients,
-    skipSmsForTest: true,
   });
+
   assert.equal(res.ok, false);
   assert.equal(res.status, 403);
   assert.match(res.error ?? '', /blocked/i);
 });
 
-test('invalid mobile number or invalid OTP format is rejected', async () => {
-  clearOtpStoreForTests();
-  const badPhone = await requestClientOtp({
+test('invalid mobile number or invalid email ID is rejected clearly', () => {
+  const badPhone = authenticateClientDirect({
     phone: '12345',
+    email: 'rahul@gmail.com',
     clients: [],
-    skipSmsForTest: true,
   });
   assert.equal(badPhone.ok, false);
 
-  const badOtp = verifyClientOtpAndLogin({
+  const badEmail = authenticateClientDirect({
     phone: '9876500009',
-    otp: '123',
+    email: 'not-an-email',
     clients: [],
   });
-  assert.equal(badOtp.ok, false);
+  assert.equal(badEmail.ok, false);
 });

@@ -7,18 +7,15 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { getCachedMarketSnapshot, getLiveMarketSnapshot } from './serverMarketFeed.ts';
 import {
+  authenticateClientDirect,
   createSessionToken,
   extractBearerToken,
   generateNextClientId,
   getAdminAuthStatus,
-  isSmsGatewayConfigured,
-  listPendingOtpRequests,
   loadClientsStore,
-  requestClientOtp,
   saveClientsStore,
   setupInitialAdminPasscode,
   verifyAdminPasscode,
-  verifyClientOtpAndLogin,
   verifySessionToken,
   type SessionPayload,
   type StoredClientAccount,
@@ -478,88 +475,28 @@ app.post('/api/auth/admin/login', (req, res) => {
   });
 });
 
-const otpRequestRateByIp = new Map<string, number[]>();
-
-app.get('/api/auth/otp/status', (_req, res) => {
-  res.json({ smsConfigured: isSmsGatewayConfigured() });
-});
-
-app.get('/api/auth/admin/pending-otps', (req, res) => {
-  if (!requireAdmin(req, res)) return;
-  res.json({
-    smsConfigured: isSmsGatewayConfigured(),
-    pendingOtps: listPendingOtpRequests(clientsStore),
-  });
-});
-
-app.post('/api/auth/client/request-otp', async (req, res) => {
-  const rateKey = req.ip || 'unknown';
-  const now = Date.now();
-  const recentIpHits = (otpRequestRateByIp.get(rateKey) ?? []).filter((t) => now - t < 15 * 60 * 1000);
-  if (recentIpHits.length >= 25) {
-    res.status(429).json({ error: 'Too many OTP requests from this device. Please wait a few minutes.' });
-    return;
-  }
-
+app.post('/api/auth/client/login', (req, res) => {
   const body = req.body as {
     name?: string;
     phone?: string;
+    email?: string;
     clientId?: string;
   };
-  const result = await requestClientOtp({
+  const result = authenticateClientDirect({
     name: typeof body.name === 'string' ? body.name : undefined,
     phone: typeof body.phone === 'string' ? body.phone : '',
-    clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
-    clients: clientsStore,
-  });
-
-  if (!result.ok) {
-    res.status(result.status ?? 400).json({ error: result.error ?? 'Could not send OTP.' });
-    return;
-  }
-
-  otpRequestRateByIp.set(rateKey, [...recentIpHits, now]);
-
-  if (result.adminPendingOtp) {
-    broadcastSseEvent('otp:requested', result.adminPendingOtp, { adminOnly: true });
-  }
-
-  // Never include the OTP code in the unauthenticated client response
-  res.json({
-    ok: true,
-    maskedPhone: result.maskedPhone,
-    delivery: result.delivery,
-    deliveryNote: result.deliveryNote,
-    expiresInSec: result.expiresInSec,
-    cooldownSec: result.cooldownSec,
-  });
-});
-
-app.post('/api/auth/client/verify-otp', (req, res) => {
-  const body = req.body as {
-    name?: string;
-    phone?: string;
-    otp?: string;
-    clientId?: string;
-  };
-  const result = verifyClientOtpAndLogin({
-    name: typeof body.name === 'string' ? body.name : undefined,
-    phone: typeof body.phone === 'string' ? body.phone : '',
-    otp: typeof body.otp === 'string' ? body.otp : '',
+    email: typeof body.email === 'string' ? body.email : '',
     clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
     clients: clientsStore,
   });
 
   if (!result.ok || !result.client || !result.updatedClients) {
-    res.status(result.status ?? 400).json({ error: result.error ?? 'OTP verification failed.' });
+    res.status(result.status ?? 400).json({ error: result.error ?? 'Client login failed.' });
     return;
   }
 
   clientsStore = result.updatedClients;
   saveClientsStore(clientsStore);
-  if (result.verifiedPhone) {
-    broadcastSseEvent('otp:cleared', { phone: result.verifiedPhone }, { adminOnly: true });
-  }
   if (result.isNewClient) {
     broadcastSseEvent('client:created', result.client, { adminOnly: true });
   }

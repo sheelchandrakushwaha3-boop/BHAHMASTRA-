@@ -26,7 +26,6 @@ import type {
   AuthSession,
   CallBlock,
   ClientAccount,
-  PendingOtpRequest,
   TradeCall,
   TradeCallAction,
   TradeCallKind,
@@ -64,9 +63,6 @@ interface TradeCallsViewProps {
   onAuthenticated: (session: AuthSession, meta?: { isNewClient?: boolean }) => void;
   onLogout: () => void;
   clients: ClientAccount[];
-  pendingOtps: PendingOtpRequest[];
-  smsConfigured: boolean;
-  onRefreshPendingOtps: () => void;
   onCreateClient: (payload: {
     name: string;
     phone: string;
@@ -168,9 +164,6 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
   onAuthenticated,
   onLogout,
   clients,
-  pendingOtps,
-  smsConfigured,
-  onRefreshPendingOtps,
   onCreateClient,
   onToggleClientActive,
   onDeleteClient,
@@ -1098,14 +1091,11 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
         </section>
       )}
 
-      {/* Admin Desk: Client Login IDs & Live WhatsApp OTP Manager */}
+      {/* Admin Desk: Client Login IDs Manager */}
       {roleView === 'admin' && isAdminAuthenticated && (
         <AdminClientManager
           clients={clients}
-          pendingOtps={pendingOtps}
-          smsConfigured={smsConfigured}
           publicOrigin={publicOrigin}
-          onRefreshPendingOtps={onRefreshPendingOtps}
           onCreateClient={onCreateClient}
           onToggleClientActive={onToggleClientActive}
           onDeleteClient={onDeleteClient}
