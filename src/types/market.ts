@@ -211,6 +211,9 @@ export interface TradeCall {
   id: string;
   blockId?: string;
   blockName?: string;
+  broadcastToAll?: boolean;
+  targetClientCount?: number;
+  deliveredClientIds?: string[];
   kind?: TradeCallKind;
   symbol: string;
   segment: TradeCallSegment;
@@ -224,6 +227,12 @@ export interface TradeCall {
   advisorName: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ClientPresenceSnapshot {
+  onlineClientIds: string[];
+  onlineCount: number;
+  totalActiveClients: number;
 }
 
 export interface LiveMarketSnapshot {

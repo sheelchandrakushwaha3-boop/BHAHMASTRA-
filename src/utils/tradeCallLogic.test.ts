@@ -204,3 +204,30 @@ test('info broadcasts validate without prices and exclude themselves from trade 
   assert.equal(filterTradeCalls(withInfo, { kind: 'info' }).length, 1);
   assert.equal(filterTradeCalls(withInfo, { kind: 'call' }).length, 3);
 });
+
+test('broadcastToAll admin messages stay visible regardless of selected block filter', () => {
+  const globalBroadcast: TradeCall = {
+    id: 'bcast-1',
+    blockId: 'client-inbox',
+    blockName: 'All Clients Broadcast',
+    broadcastToAll: true,
+    kind: 'info',
+    symbol: 'URGENT UPDATE',
+    segment: 'Cash',
+    action: 'BUY',
+    entryPrice: 0,
+    targetPrice: 0,
+    stopLoss: 0,
+    status: 'Info',
+    message: 'Market volatile — trail SL on all active positions.',
+    advisorName: 'Brahmastra Admin',
+    createdAt: '2026-12-15T07:00:00.000Z',
+    updatedAt: '2026-12-15T07:00:00.000Z',
+  };
+
+  const combined = [globalBroadcast, ...SAMPLE_CALLS];
+  const fnoView = filterTradeCalls(combined, { blockId: 'nifty-fno' });
+  assert.equal(fnoView.some((c) => c.id === 'bcast-1'), true);
+  assert.equal(fnoView.some((c) => c.id === 'c1'), true);
+  assert.equal(fnoView.some((c) => c.id === 'c2'), false);
+});

@@ -9,6 +9,7 @@ import type {
 export interface TradeCallDraft {
   blockId?: string;
   blockName?: string;
+  broadcastToAll?: boolean;
   kind?: TradeCallKind;
   symbol: string;
   segment: TradeCallSegment;
@@ -184,7 +185,7 @@ export function filterTradeCalls(
     const itemKind: TradeCallKind = c.kind ?? 'call';
     if (kindFilter !== 'all' && itemKind !== kindFilter) return false;
     if (status !== 'All' && c.status !== status) return false;
-    if (blockId !== 'all' && c.blockId !== blockId) return false;
+    if (blockId !== 'all' && !c.broadcastToAll && c.blockId !== blockId) return false;
     if (q) {
       const hay = `${c.symbol} ${c.segment} ${c.blockName ?? ''} ${c.message} ${c.advisorName}`.toLowerCase();
       if (!hay.includes(q)) return false;

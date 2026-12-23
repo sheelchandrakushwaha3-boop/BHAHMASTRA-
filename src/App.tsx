@@ -38,6 +38,7 @@ import type {
   AuthSession,
   CallBlock,
   ClientAccount,
+  ClientPresenceSnapshot,
   ExploreModuleId,
   LiveMarketSnapshot,
   MainTab,
@@ -130,6 +131,11 @@ export default function App() {
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [clients, setClients] = useState<ClientAccount[]>([]);
+  const [clientPresence, setClientPresence] = useState<ClientPresenceSnapshot>({
+    onlineClientIds: [],
+    onlineCount: 0,
+    totalActiveClients: 0,
+  });
 
   // Live Call Blocks, Trade Calls & Client Notifications state
   const [callBlocks, setCallBlocks] = useState<CallBlock[]>([]);
@@ -170,6 +176,8 @@ export default function App() {
 
   const activeTabRef = useRef<MainTab>(activeTab);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
+  const ackedCallIdsRef = useRef<Set<string>>(new Set());
+  const sessionKeyRef = useRef<string | null>(null);
 
   const applyLiveMarketSnapshot = (snapshot: LiveMarketSnapshot | null | undefined) => {
     if (!snapshot || !Array.isArray(snapshot.indices) || !Array.isArray(snapshot.stocks)) return;
@@ -198,6 +206,8 @@ export default function App() {
     setAuthSession(null);
     setTradeCalls([]);
     setClients([]);
+    setClientPresence({ onlineClientIds: [], onlineCount: 0, totalActiveClients: 0 });
+    ackedCallIdsRef.current.clear();
     setUnreadCallsCount(0);
     setLiveCallToast(null);
     setLoginNotice(null);
@@ -214,16 +224,45 @@ export default function App() {
     });
   };
 
+  const ackCallsBatch = async (ids: string[], token?: string) => {
+    const freshIds = ids.filter((id) => id && !ackedCallIdsRef.current.has(id));
+    if (freshIds.length === 0) return;
+    for (const id of freshIds) {
+      ackedCallIdsRef.current.add(id);
+    }
+    try {
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'BRAHMASTRA',
+        'Content-Type': 'application/json',
+      };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch('/api/calls/ack-batch', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({ ids: freshIds.slice(0, 100) }),
+      });
+      if (!res.ok) {
+        for (const id of freshIds) ackedCallIdsRef.current.delete(id);
+      }
+    } catch {
+      for (const id of freshIds) ackedCallIdsRef.current.delete(id);
+    }
+  };
+
   const fetchProtectedData = async (session: AuthSession) => {
     setCallsLoading(true);
     try {
       const headers: Record<string, string> = { 'X-Requested-With': 'BRAHMASTRA' };
       if (session.token) headers.Authorization = `Bearer ${session.token}`;
-      const [blocksRes, callsRes, clientsRes] = await Promise.all([
+      const [blocksRes, callsRes, clientsRes, presenceRes] = await Promise.all([
         fetch('/api/blocks', { credentials: 'same-origin', headers }),
         fetch('/api/calls', { credentials: 'same-origin', headers }),
         session.role === 'admin'
           ? fetch('/api/clients', { credentials: 'same-origin', headers })
+          : Promise.resolve(null),
+        session.role === 'admin'
+          ? fetch('/api/clients/presence', { credentials: 'same-origin', headers })
           : Promise.resolve(null),
       ]);
 
@@ -243,6 +282,12 @@ export default function App() {
         const callsData = (await callsRes.json()) as { calls?: TradeCall[] };
         if (Array.isArray(callsData.calls)) {
           setTradeCalls(callsData.calls);
+          if (session.role === 'client' && callsData.calls.length > 0) {
+            void ackCallsBatch(
+              callsData.calls.map((c) => c.id),
+              session.token,
+            );
+          }
         }
       }
 
@@ -251,6 +296,13 @@ export default function App() {
           clients?: ClientAccount[];
         };
         if (Array.isArray(clientData.clients)) setClients(clientData.clients);
+      }
+
+      if (presenceRes && presenceRes.ok) {
+        const presenceData = (await presenceRes.json()) as {
+          presence?: ClientPresenceSnapshot;
+        };
+        if (presenceData.presence) setClientPresence(presenceData.presence);
       }
     } catch {
       // Keep existing state if offline
@@ -344,12 +396,68 @@ export default function App() {
   // Authenticated Trade Call & Admin SSE stream (uses HttpOnly session cookie or Bearer header)
   const sessionKey = authSession ? `${authSession.role}:${authSession.clientId ?? 'admin'}` : null;
   useEffect(() => {
+    if (sessionKeyRef.current !== sessionKey) {
+      ackedCallIdsRef.current.clear();
+      sessionKeyRef.current = sessionKey;
+    }
     if (!sessionKey) return;
     const token = authSession?.token;
+    const isClientRole = authSession?.role === 'client';
 
     let cancelled = false;
+    let hasConnectedOnce = false;
     let reconnectTimer: number | null = null;
     const controller = new AbortController();
+
+    const syncCallsAndAck = async () => {
+      try {
+        const headers: Record<string, string> = { 'X-Requested-With': 'BRAHMASTRA' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const callsRes = await fetch('/api/calls', {
+          credentials: 'same-origin',
+          headers,
+          signal: controller.signal,
+        });
+        if (callsRes.status === 401) {
+          clearClientAuthState();
+          return;
+        }
+        if (callsRes.ok) {
+          const data = (await callsRes.json()) as { calls?: TradeCall[] };
+          if (Array.isArray(data.calls)) {
+            const syncedCalls = data.calls;
+            setTradeCalls((prev) => {
+              let next = prev;
+              for (const item of [...syncedCalls].reverse()) {
+                next = mergeTradeCallEvent(next, item);
+              }
+              return next.sort(
+                (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+              );
+            });
+            if (isClientRole && syncedCalls.length > 0) {
+              void ackCallsBatch(
+                syncedCalls.map((c) => c.id),
+                token,
+              );
+            }
+          }
+        }
+        if (!isClientRole) {
+          const presenceRes = await fetch('/api/clients/presence', {
+            credentials: 'same-origin',
+            headers,
+            signal: controller.signal,
+          });
+          if (presenceRes.ok) {
+            const pData = (await presenceRes.json()) as { presence?: ClientPresenceSnapshot };
+            if (pData.presence) setClientPresence(pData.presence);
+          }
+        }
+      } catch {
+        // Ignore offline/aborted sync attempts
+      }
+    };
 
     const notifyIncoming = (call: TradeCall, kind: 'new' | 'update') => {
       setLiveCallToast({ call, kind });
@@ -379,14 +487,52 @@ export default function App() {
 
     const handleSseEvent = (eventName: string, rawData: string) => {
       try {
-        if (eventName === 'call:created') {
+        if (eventName === 'connected') {
+          if (hasConnectedOnce) {
+            void syncCallsAndAck();
+          }
+          hasConnectedOnce = true;
+        } else if (eventName === 'call:created') {
           const call = JSON.parse(rawData) as TradeCall;
           setTradeCalls((prev) => mergeTradeCallEvent(prev, call));
           notifyIncoming(call, 'new');
+          if (isClientRole) {
+            void ackCallsBatch([call.id], token);
+          }
         } else if (eventName === 'call:updated') {
           const call = JSON.parse(rawData) as TradeCall;
           setTradeCalls((prev) => mergeTradeCallEvent(prev, call));
           notifyIncoming(call, 'update');
+          if (isClientRole) {
+            void ackCallsBatch([call.id], token);
+          }
+        } else if (eventName === 'call:delivery') {
+          const payload = JSON.parse(rawData) as {
+            id?: string;
+            deliveredClientIds?: string[];
+            targetClientCount?: number;
+          };
+          if (payload.id && Array.isArray(payload.deliveredClientIds)) {
+            setTradeCalls((prev) =>
+              prev.map((c) =>
+                c.id === payload.id
+                  ? {
+                      ...c,
+                      deliveredClientIds: payload.deliveredClientIds,
+                      targetClientCount:
+                        typeof payload.targetClientCount === 'number'
+                          ? payload.targetClientCount
+                          : c.targetClientCount,
+                    }
+                  : c,
+              ),
+            );
+          }
+        } else if (eventName === 'presence:clients') {
+          const presence = JSON.parse(rawData) as ClientPresenceSnapshot;
+          if (typeof presence.onlineCount === 'number') {
+            setClientPresence(presence);
+          }
         } else if (eventName === 'call:deleted') {
           const payload = JSON.parse(rawData) as { id?: string };
           if (payload.id) {
@@ -468,10 +614,18 @@ export default function App() {
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void syncCallsAndAck();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     void connectStream();
 
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
@@ -597,6 +751,7 @@ export default function App() {
 
   const handleCreateCall = async (payload: {
     blockId: string;
+    broadcastToAll?: boolean;
     kind?: TradeCallKind;
     symbol: string;
     segment: TradeCallSegment;
@@ -606,7 +761,13 @@ export default function App() {
     stopLoss: number;
     message: string;
     advisorName: string;
-  }): Promise<{ ok: boolean; error?: string }> => {
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    call?: TradeCall;
+    onlineClientsCount?: number;
+    totalActiveClients?: number;
+  }> => {
     try {
       const res = await fetch('/api/calls', {
         method: 'POST',
@@ -618,12 +779,22 @@ export default function App() {
         clearClientAuthState();
         return { ok: false, error: 'Admin sign-in expired.' };
       }
-      const data = (await res.json()) as { call?: TradeCall; error?: string };
+      const data = (await res.json()) as {
+        call?: TradeCall;
+        error?: string;
+        onlineClientsCount?: number;
+        totalActiveClients?: number;
+      };
       if (!res.ok || !data.call) {
         return { ok: false, error: data.error ?? 'Failed to send trade call.' };
       }
       setTradeCalls((prev) => mergeTradeCallEvent(prev, data.call!));
-      return { ok: true };
+      return {
+        ok: true,
+        call: data.call,
+        onlineClientsCount: data.onlineClientsCount,
+        totalActiveClients: data.totalActiveClients,
+      };
     } catch {
       return { ok: false, error: 'Network error while sending call.' };
     }
@@ -1251,6 +1422,7 @@ export default function App() {
               onAuthenticated={handleAuthenticated}
               onLogout={handleLogout}
               clients={clients}
+              clientPresence={clientPresence}
               onCreateClient={handleCreateClient}
               onToggleClientActive={handleToggleClientActive}
               onDeleteClient={handleDeleteClient}

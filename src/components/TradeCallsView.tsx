@@ -26,6 +26,7 @@ import type {
   AuthSession,
   CallBlock,
   ClientAccount,
+  ClientPresenceSnapshot,
   TradeCall,
   TradeCallAction,
   TradeCallKind,
@@ -45,6 +46,8 @@ import { AdminClientManager } from './AdminClientManager';
 import { ClientLoginPanel } from './ClientLoginPanel';
 import { ClientDownloadLinkBar, ClientMobileInstallBanner } from './PWAInstallControls';
 
+const ALL_CLIENTS_TARGET = '__all_clients__';
+
 interface TradeCallsViewProps {
   blocks: CallBlock[];
   calls: TradeCall[];
@@ -63,6 +66,7 @@ interface TradeCallsViewProps {
   onAuthenticated: (session: AuthSession, meta?: { isNewClient?: boolean }) => void;
   onLogout: () => void;
   clients: ClientAccount[];
+  clientPresence?: ClientPresenceSnapshot;
   onCreateClient: (payload: {
     name: string;
     phone: string;
@@ -75,6 +79,7 @@ interface TradeCallsViewProps {
   onDeleteBlock: (id: string) => Promise<void>;
   onCreateCall: (payload: {
     blockId: string;
+    broadcastToAll?: boolean;
     kind?: TradeCallKind;
     symbol: string;
     segment: TradeCallSegment;
@@ -84,7 +89,13 @@ interface TradeCallsViewProps {
     stopLoss: number;
     message: string;
     advisorName: string;
-  }) => Promise<{ ok: boolean; error?: string }>;
+  }) => Promise<{
+    ok: boolean;
+    error?: string;
+    call?: TradeCall;
+    onlineClientsCount?: number;
+    totalActiveClients?: number;
+  }>;
   onUpdateCallStatus: (id: string, status: TradeCallStatus) => Promise<void>;
   onDeleteCall: (id: string) => Promise<void>;
 }
@@ -164,6 +175,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
   onAuthenticated,
   onLogout,
   clients,
+  clientPresence,
   onCreateClient,
   onToggleClientActive,
   onDeleteClient,
@@ -205,15 +217,14 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
     }
   };
 
-  // Admin Quick Message & Info Bar state
+  // Admin Quick Message & Info Bar state (defaults to ALL active clients)
   const [quickTitle, setQuickTitle] = useState('');
   const [quickMessage, setQuickMessage] = useState('');
-  const [quickBlockId, setQuickBlockId] = useState<string>(() =>
-    selectedBlockId !== 'all' ? selectedBlockId : blocks[0]?.id ?? 'client-inbox',
-  );
+  const [quickBlockId, setQuickBlockId] = useState<string>(ALL_CLIENTS_TARGET);
   const [quickError, setQuickError] = useState<string | null>(null);
   const [quickSuccess, setQuickSuccess] = useState<string | null>(null);
   const [sendingQuick, setSendingQuick] = useState(false);
+  const [expandedDeliveryCallId, setExpandedDeliveryCallId] = useState<string | null>(null);
 
   // Admin new block state
   const [showNewBlockForm, setShowNewBlockForm] = useState(false);
@@ -226,6 +237,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
   const [targetBlockId, setTargetBlockId] = useState<string>(() =>
     selectedBlockId !== 'all' ? selectedBlockId : blocks[0]?.id ?? 'nifty-fno',
   );
+  const [callBroadcastAll, setCallBroadcastAll] = useState(false);
   const [symbol, setSymbol] = useState('');
   const [segment, setSegment] = useState<TradeCallSegment>('Intraday');
   const [action, setAction] = useState<TradeCallAction>('BUY');
@@ -238,18 +250,29 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const activeClientsTotal =
+    clientPresence?.totalActiveClients ?? clients.filter((c) => c.active).length;
+  const onlineClientsNow = clientPresence?.onlineCount ?? 0;
+
   useEffect(() => {
     if (selectedBlockId !== 'all' && blocks.some((b) => b.id === selectedBlockId)) {
       setTargetBlockId(selectedBlockId);
-      setQuickBlockId(selectedBlockId);
     } else if (!blocks.some((b) => b.id === targetBlockId) && blocks[0]) {
       setTargetBlockId(blocks[0].id);
-      setQuickBlockId(blocks[0].id);
     }
-  }, [selectedBlockId, blocks, targetBlockId]);
+    if (
+      quickBlockId !== ALL_CLIENTS_TARGET &&
+      !blocks.some((b) => b.id === quickBlockId)
+    ) {
+      setQuickBlockId(ALL_CLIENTS_TARGET);
+    }
+  }, [selectedBlockId, blocks, targetBlockId, quickBlockId]);
 
   const scopedCalls = useMemo(
-    () => (selectedBlockId === 'all' ? calls : calls.filter((c) => c.blockId === selectedBlockId)),
+    () =>
+      selectedBlockId === 'all'
+        ? calls
+        : calls.filter((c) => c.broadcastToAll || c.blockId === selectedBlockId),
     [calls, selectedBlockId],
   );
 
@@ -300,11 +323,15 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
     setQuickError(null);
     setQuickSuccess(null);
 
-    const chosenBlock = blocks.find((b) => b.id === quickBlockId) ?? blocks[0];
+    const isAllClients = quickBlockId === ALL_CLIENTS_TARGET;
+    const chosenBlock = isAllClients
+      ? blocks.find((b) => b.id === 'client-inbox') ?? blocks[0]
+      : blocks.find((b) => b.id === quickBlockId) ?? blocks[0];
     const validated = validateTradeCallDraft({
       kind: 'info',
       blockId: chosenBlock?.id,
-      blockName: chosenBlock?.name,
+      blockName: isAllClients ? 'All Clients Broadcast' : chosenBlock?.name,
+      broadcastToAll: isAllClients,
       symbol: quickTitle || 'MARKET UPDATE',
       segment: 'Cash',
       action: 'BUY',
@@ -322,7 +349,8 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
 
     setSendingQuick(true);
     const result = await onCreateCall({
-      blockId: chosenBlock?.id ?? quickBlockId,
+      blockId: chosenBlock?.id ?? 'client-inbox',
+      broadcastToAll: isAllClients,
       kind: 'info',
       symbol: validated.data.symbol,
       segment: 'Cash',
@@ -340,9 +368,19 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
       return;
     }
 
-    setQuickSuccess(
-      `Broadcasted "${validated.data.symbol}" to clients in "${chosenBlock?.name ?? 'Inbox'}".`,
-    );
+    const total = result.totalActiveClients ?? activeClientsTotal;
+    const online = result.onlineClientsCount ?? onlineClientsNow;
+    if (isAllClients) {
+      setQuickSuccess(
+        total > 0
+          ? `Sent "${validated.data.symbol}" to ALL ${total} active clients (${online} online now · offline clients receive automatically on open).`
+          : `Broadcast "${validated.data.symbol}" saved — it will deliver automatically to every client as soon as they sign in.`,
+      );
+    } else {
+      setQuickSuccess(
+        `Broadcasted "${validated.data.symbol}" to clients in "${chosenBlock?.name ?? 'Inbox'}" (${online} online).`,
+      );
+    }
     setQuickTitle('');
     setQuickMessage('');
   };
@@ -403,6 +441,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
     setSubmitting(true);
     const result = await onCreateCall({
       blockId: chosenBlock?.id ?? targetBlockId,
+      broadcastToAll: callBroadcastAll,
       kind: 'call',
       symbol: validated.data.symbol,
       segment: validated.data.segment,
@@ -420,8 +459,12 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
       return;
     }
 
+    const total = result.totalActiveClients ?? activeClientsTotal;
+    const online = result.onlineClientsCount ?? onlineClientsNow;
     setFormSuccess(
-      `Sent ${validated.data.action} call for ${validated.data.symbol} in "${chosenBlock?.name ?? 'Block'}" to clients.`,
+      callBroadcastAll
+        ? `Sent ${validated.data.action} call for ${validated.data.symbol} to ALL ${total} active clients (${online} online now).`
+        : `Sent ${validated.data.action} call for ${validated.data.symbol} in "${chosenBlock?.name ?? 'Block'}" to clients.`,
     );
     setSymbol('');
     setEntryPrice('');
@@ -572,11 +615,11 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
             <div className="flex items-center gap-2">
               <MessageSquarePlus className="w-4 h-4 text-[#155EEF]" />
               <h3 className="text-sm sm:text-base font-bold text-slate-900">
-                Admin Quick Message &amp; Info Bar
+                Admin Broadcast Message &amp; Info Bar
               </h3>
             </div>
-            <span className="text-xs text-slate-500">
-              Type any message, call alert, or market update for clients
+            <span className="text-xs font-semibold font-mono tabular-nums text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1">
+              {onlineClientsNow} / {activeClientsTotal} Clients Online
             </span>
           </div>
 
@@ -584,7 +627,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
               <div className="sm:col-span-3">
                 <label htmlFor="quick-block" className="sr-only">
-                  Target Block
+                  Broadcast Target
                 </label>
                 <select
                   id="quick-block"
@@ -592,6 +635,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                   onChange={(e) => setQuickBlockId(e.target.value)}
                   className="w-full min-h-[42px] px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
                 >
+                  <option value={ALL_CLIENTS_TARGET}>All Clients (Broadcast to All)</option>
                   {blocks.map((block) => (
                     <option key={block.id} value={block.id}>
                       {block.name}
@@ -623,7 +667,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                   type="text"
                   value={quickMessage}
                   onChange={(e) => setQuickMessage(e.target.value)}
-                  placeholder="Type call or market information for clients..."
+                  placeholder="Type message to send to ALL clients..."
                   className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
                 />
               </div>
@@ -635,7 +679,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                   className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#155EEF] hover:bg-[#1049BE] disabled:opacity-50 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>{sendingQuick ? 'Sending...' : 'Broadcast'}</span>
+                  <span>{sendingQuick ? 'Sending...' : 'Send to All'}</span>
                 </button>
               </div>
             </div>
@@ -804,7 +848,6 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                   onClick={() => {
                     onSelectBlock(block.id);
                     setTargetBlockId(block.id);
-                    setQuickBlockId(block.id);
                   }}
                   className="w-full text-left"
                 >
@@ -1071,6 +1114,16 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
               </button>
             </div>
 
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={callBroadcastAll}
+                onChange={(e) => setCallBroadcastAll(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-[#0F3D8A] focus:ring-[#155EEF]"
+              />
+              <span>Also broadcast this trade call to ALL {activeClientsTotal} active clients</span>
+            </label>
+
             {formError && (
               <div
                 role="alert"
@@ -1204,7 +1257,13 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                             <span>{call.action}</span>
                           </span>
                         )}
-                        {call.blockName && (
+                        {call.broadcastToAll && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-semibold text-emerald-700">All Clients</span>
+                          </>
+                        )}
+                        {call.blockName && !call.broadcastToAll && (
                           <>
                             <span aria-hidden="true">·</span>
                             <span className="font-semibold text-[#0F3D8A]">{call.blockName}</span>
@@ -1264,7 +1323,9 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                         ) : (
                           <Copy className="w-3 h-3" />
                         )}
-                        <span>{copiedCallId === call.id ? 'Copied' : 'Copy Call'}</span>
+                        <span>
+                          {copiedCallId === call.id ? 'Copied' : isInfo ? 'Copy Message' : 'Copy Call'}
+                        </span>
                       </button>
                     </div>
                   </div>
@@ -1287,50 +1348,82 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                     </div>
                   )}
 
-                  {/* Admin Record Controls */}
+                  {/* Admin Record Controls & Delivery Receipt */}
                   {roleView === 'admin' && isAdminAuthenticated && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {!isInfo && call.status !== 'Target Hit' && (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => onUpdateCallStatus(call.id, 'Target Hit')}
-                            className="min-h-[34px] px-3 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                            onClick={() =>
+                              setExpandedDeliveryCallId((prev) =>
+                                prev === call.id ? null : call.id,
+                              )
+                            }
+                            className="min-h-[32px] px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-semibold font-mono tabular-nums inline-flex items-center gap-1.5 transition-colors"
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Target Hit</span>
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>
+                              Delivered: {call.deliveredClientIds?.length ?? 0}
+                              {typeof call.targetClientCount === 'number'
+                                ? `/${Math.max(call.targetClientCount, call.deliveredClientIds?.length ?? 0)}`
+                                : ''}
+                            </span>
                           </button>
-                        )}
-                        {!isInfo && call.status !== 'SL Hit' && (
-                          <button
-                            type="button"
-                            onClick={() => onUpdateCallStatus(call.id, 'SL Hit')}
-                            className="min-h-[34px] px-3 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-                          >
-                            <XCircle className="w-3.5 h-3.5" />
-                            <span>SL Hit</span>
-                          </button>
-                        )}
-                        {!isInfo && call.status === 'Active' && (
-                          <button
-                            type="button"
-                            onClick={() => onUpdateCallStatus(call.id, 'Closed')}
-                            className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors"
-                          >
-                            Close Call
-                          </button>
-                        )}
+
+                          {!isInfo && call.status !== 'Target Hit' && (
+                            <button
+                              type="button"
+                              onClick={() => onUpdateCallStatus(call.id, 'Target Hit')}
+                              className="min-h-[34px] px-3 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Target Hit</span>
+                            </button>
+                          )}
+                          {!isInfo && call.status !== 'SL Hit' && (
+                            <button
+                              type="button"
+                              onClick={() => onUpdateCallStatus(call.id, 'SL Hit')}
+                              className="min-h-[34px] px-3 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              <span>SL Hit</span>
+                            </button>
+                          )}
+                          {!isInfo && call.status === 'Active' && (
+                            <button
+                              type="button"
+                              onClick={() => onUpdateCallStatus(call.id, 'Closed')}
+                              className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors"
+                            >
+                              Close Call
+                            </button>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => onDeleteCall(call.id)}
+                          aria-label={`Delete ${call.symbol} item`}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 inline-flex items-center gap-1 text-xs font-medium transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete</span>
+                        </button>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => onDeleteCall(call.id)}
-                        aria-label={`Delete ${call.symbol} item`}
-                        className="min-h-[34px] px-2.5 py-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 inline-flex items-center gap-1 text-xs font-medium transition-colors"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Delete</span>
-                      </button>
+                      {expandedDeliveryCallId === call.id && (
+                        <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-600">
+                          {call.deliveredClientIds && call.deliveredClientIds.length > 0 ? (
+                            <span className="font-mono">
+                              Delivered to: {call.deliveredClientIds.join(', ')}
+                            </span>
+                          ) : (
+                            <span>Waiting for active clients to connect and acknowledge receipt.</span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </article>

@@ -51,6 +51,9 @@ interface ServerTradeCall {
   id: string;
   blockId?: string;
   blockName?: string;
+  broadcastToAll?: boolean;
+  targetClientCount?: number;
+  deliveredClientIds?: string[];
   kind?: TradeCallKind;
   symbol: string;
   segment: TradeCallSegment;
@@ -64,6 +67,12 @@ interface ServerTradeCall {
   advisorName: string;
   createdAt: string;
   updatedAt: string;
+}
+
+interface ClientPresenceSnapshot {
+  onlineClientIds: string[];
+  onlineCount: number;
+  totalActiveClients: number;
 }
 
 const DEFAULT_BLOCKS: ServerCallBlock[] = [
@@ -217,6 +226,14 @@ function ensureCallsStore(): ServerTradeCall[] {
       return (parsed as ServerTradeCall[]).map((c) => ({
         ...c,
         ...inferDefaultBlock(c),
+        broadcastToAll: Boolean(c.broadcastToAll),
+        deliveredClientIds: Array.isArray(c.deliveredClientIds)
+          ? Array.from(new Set(c.deliveredClientIds.filter((id): id is string => typeof id === 'string')))
+          : [],
+        targetClientCount:
+          typeof c.targetClientCount === 'number' && Number.isFinite(c.targetClientCount)
+            ? Math.max(0, Math.floor(c.targetClientCount))
+            : undefined,
       }));
     }
   } catch (err) {
@@ -243,10 +260,47 @@ let clientsStore: StoredClientAccount[] = loadClientsStore();
 const marketSseClients = new Set<Response>();
 const authenticatedSseClients = new Map<Response, SessionPayload>();
 
-function canSessionAccessBlock(session: SessionPayload, blockId?: string): boolean {
+function canSessionAccessBlock(
+  session: SessionPayload,
+  blockId?: string,
+  broadcastToAll?: boolean,
+): boolean {
   if (session.role === 'admin') return true;
+  if (broadcastToAll) return true;
   if (session.allowedBlockIds.includes('all')) return true;
   return Boolean(blockId && session.allowedBlockIds.includes(blockId));
+}
+
+function getEligibleActiveClientCount(blockId?: string, broadcastToAll?: boolean): number {
+  const activeClients = clientsStore.filter((c) => c.active);
+  if (broadcastToAll) return activeClients.length;
+  return activeClients.filter(
+    (c) =>
+      c.allowedBlockIds.includes('all') ||
+      Boolean(blockId && c.allowedBlockIds.includes(blockId)),
+  ).length;
+}
+
+function getClientPresenceSnapshot(): ClientPresenceSnapshot {
+  const activeClients = clientsStore.filter((c) => c.active);
+  const activeIds = new Set(activeClients.map((c) => c.clientId));
+  const onlineSet = new Set<string>();
+  for (const session of authenticatedSseClients.values()) {
+    if (session.role === 'client' && session.clientId && activeIds.has(session.clientId)) {
+      onlineSet.add(session.clientId);
+    }
+  }
+  const onlineClientIds = Array.from(onlineSet).sort();
+  return {
+    onlineClientIds,
+    onlineCount: onlineClientIds.length,
+    totalActiveClients: activeClients.length,
+  };
+}
+
+function stripDeliveryForClient(call: ServerTradeCall): ServerTradeCall {
+  const { deliveredClientIds: _delivered, targetClientCount: _target, ...safe } = call;
+  return safe;
 }
 
 function broadcastMarketSseEvent(eventName: string, payload: unknown): void {
@@ -263,18 +317,40 @@ function broadcastMarketSseEvent(eventName: string, payload: unknown): void {
 function broadcastSseEvent(
   eventName: string,
   payload: unknown,
-  options?: { adminOnly?: boolean; blockId?: string },
+  options?: { adminOnly?: boolean; blockId?: string; broadcastToAll?: boolean },
 ): void {
   const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const [res, session] of authenticatedSseClients.entries()) {
     if (options?.adminOnly && session.role !== 'admin') continue;
-    if (options?.blockId && !canSessionAccessBlock(session, options.blockId)) continue;
+    if (
+      (options?.blockId || options?.broadcastToAll) &&
+      !canSessionAccessBlock(session, options?.blockId, options?.broadcastToAll)
+    ) {
+      continue;
+    }
     try {
       res.write(frame);
     } catch {
       authenticatedSseClients.delete(res);
     }
   }
+}
+
+function broadcastCallEvent(eventName: 'call:created' | 'call:updated', call: ServerTradeCall): void {
+  const adminFrame = `event: ${eventName}\ndata: ${JSON.stringify(call)}\n\n`;
+  const clientFrame = `event: ${eventName}\ndata: ${JSON.stringify(stripDeliveryForClient(call))}\n\n`;
+  for (const [res, session] of authenticatedSseClients.entries()) {
+    if (!canSessionAccessBlock(session, call.blockId, call.broadcastToAll)) continue;
+    try {
+      res.write(session.role === 'admin' ? adminFrame : clientFrame);
+    } catch {
+      authenticatedSseClients.delete(res);
+    }
+  }
+}
+
+function broadcastAdminPresence(): void {
+  broadcastSseEvent('presence:clients', getClientPresenceSnapshot(), { adminOnly: true });
 }
 
 function isSecureRequest(req: Request): boolean {
@@ -556,6 +632,7 @@ app.post('/api/auth/client/login', (req, res) => {
   saveClientsStore(clientsStore);
   if (result.isNewClient) {
     broadcastSseEvent('client:created', result.client, { adminOnly: true });
+    broadcastAdminPresence();
   }
 
   const token = createSessionToken({
@@ -591,6 +668,11 @@ app.get('/api/clients', (req, res) => {
   res.json({
     clients: clientsStore,
   });
+});
+
+app.get('/api/clients/presence', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ presence: getClientPresenceSnapshot() });
 });
 
 app.post('/api/clients', (req, res) => {
@@ -655,6 +737,7 @@ app.post('/api/clients', (req, res) => {
   clientsStore = [created, ...clientsStore];
   saveClientsStore(clientsStore);
   broadcastSseEvent('client:created', created, { adminOnly: true });
+  broadcastAdminPresence();
   res.status(201).json({ client: created });
 });
 
@@ -682,6 +765,7 @@ app.patch('/api/clients/:id', (req, res) => {
   };
   clientsStore[idx] = updated;
   saveClientsStore(clientsStore);
+  broadcastAdminPresence();
   res.json({ client: updated });
 });
 
@@ -694,6 +778,7 @@ app.delete('/api/clients/:id', (req, res) => {
   }
   clientsStore = clientsStore.filter((c) => c.id !== id);
   saveClientsStore(clientsStore);
+  broadcastAdminPresence();
   res.json({ deletedId: id });
 });
 
@@ -709,6 +794,11 @@ app.get('/api/calls/stream', (req, res) => {
 
   res.write(`event: connected\ndata: ${JSON.stringify({ role: session.role })}\n\n`);
   authenticatedSseClients.set(res, session);
+  if (session.role === 'admin') {
+    res.write(`event: presence:clients\ndata: ${JSON.stringify(getClientPresenceSnapshot())}\n\n`);
+  } else {
+    broadcastAdminPresence();
+  }
 
   const heartbeat = setInterval(() => {
     try {
@@ -716,12 +806,16 @@ app.get('/api/calls/stream', (req, res) => {
     } catch {
       clearInterval(heartbeat);
       authenticatedSseClients.delete(res);
+      broadcastAdminPresence();
     }
   }, 25000);
 
   req.on('close', () => {
     clearInterval(heartbeat);
     authenticatedSseClients.delete(res);
+    if (session.role === 'client') {
+      broadcastAdminPresence();
+    }
   });
 });
 
@@ -790,15 +884,122 @@ app.get('/api/calls', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
   const sorted = [...tradeCallsStore]
-    .filter((c) => canSessionAccessBlock(session, c.blockId))
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    .filter((c) => canSessionAccessBlock(session, c.blockId, c.broadcastToAll))
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .map((c) => (session.role === 'admin' ? c : stripDeliveryForClient(c)));
   res.json({ calls: sorted });
+});
+
+app.post('/api/calls/ack-batch', (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (session.role !== 'client' || !session.clientId) {
+    res.json({ ok: true, acknowledgedCount: 0 });
+    return;
+  }
+  const body = req.body as { ids?: unknown };
+  const rawIds = Array.isArray(body.ids) ? body.ids : [];
+  const idSet = new Set(
+    rawIds
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      .slice(0, 100),
+  );
+  if (idSet.size === 0) {
+    res.json({ ok: true, acknowledgedCount: 0 });
+    return;
+  }
+
+  let changed = false;
+  const updatedPayloads: { id: string; deliveredClientIds: string[]; targetClientCount?: number }[] = [];
+  const verifiedClientId = session.clientId;
+
+  tradeCallsStore = tradeCallsStore.map((call) => {
+    if (!idSet.has(call.id)) return call;
+    if (!canSessionAccessBlock(session, call.blockId, call.broadcastToAll)) return call;
+    const existingIds = Array.isArray(call.deliveredClientIds) ? call.deliveredClientIds : [];
+    if (existingIds.includes(verifiedClientId)) return call;
+    changed = true;
+    const nextIds = [...existingIds, verifiedClientId];
+    const nextTarget =
+      typeof call.targetClientCount === 'number'
+        ? Math.max(call.targetClientCount, nextIds.length)
+        : getEligibleActiveClientCount(call.blockId, call.broadcastToAll);
+    const updatedCall: ServerTradeCall = {
+      ...call,
+      deliveredClientIds: nextIds,
+      targetClientCount: Math.max(nextTarget, nextIds.length),
+    };
+    updatedPayloads.push({
+      id: updatedCall.id,
+      deliveredClientIds: updatedCall.deliveredClientIds ?? [],
+      targetClientCount: updatedCall.targetClientCount,
+    });
+    return updatedCall;
+  });
+
+  if (changed) {
+    writeCallsStore(tradeCallsStore);
+    for (const payload of updatedPayloads) {
+      broadcastSseEvent('call:delivery', payload, { adminOnly: true });
+    }
+  }
+
+  res.json({ ok: true, acknowledgedCount: updatedPayloads.length });
+});
+
+app.post('/api/calls/:id/ack', (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (session.role !== 'client' || !session.clientId) {
+    res.json({ ok: true, skipped: true });
+    return;
+  }
+  const { id } = req.params;
+  const idx = tradeCallsStore.findIndex((c) => c.id === id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Call not found.' });
+    return;
+  }
+  const existing = tradeCallsStore[idx];
+  if (!canSessionAccessBlock(session, existing.blockId, existing.broadcastToAll)) {
+    res.status(403).json({ error: 'Not authorized for this channel.' });
+    return;
+  }
+
+  const verifiedClientId = session.clientId;
+  const currentIds = Array.isArray(existing.deliveredClientIds) ? existing.deliveredClientIds : [];
+  if (!currentIds.includes(verifiedClientId)) {
+    const nextIds = [...currentIds, verifiedClientId];
+    const baseTarget =
+      typeof existing.targetClientCount === 'number'
+        ? existing.targetClientCount
+        : getEligibleActiveClientCount(existing.blockId, existing.broadcastToAll);
+    const updated: ServerTradeCall = {
+      ...existing,
+      deliveredClientIds: nextIds,
+      targetClientCount: Math.max(baseTarget, nextIds.length),
+    };
+    tradeCallsStore[idx] = updated;
+    writeCallsStore(tradeCallsStore);
+    broadcastSseEvent(
+      'call:delivery',
+      {
+        id: updated.id,
+        deliveredClientIds: updated.deliveredClientIds ?? [],
+        targetClientCount: updated.targetClientCount,
+      },
+      { adminOnly: true },
+    );
+  }
+  res.json({ ok: true });
 });
 
 app.post('/api/calls', (req, res) => {
   if (!requireAdmin(req, res)) return;
   const body = req.body as Partial<ServerTradeCall>;
   const kind: TradeCallKind = body.kind === 'info' ? 'info' : 'call';
+  const broadcastToAll =
+    typeof body.broadcastToAll === 'boolean' ? body.broadcastToAll : kind === 'info';
   const action: TradeCallAction = body.action === 'SELL' ? 'SELL' : 'BUY';
   const validSegments: TradeCallSegment[] = ['Intraday', 'F&O', 'Cash', 'Positional'];
   const segment: TradeCallSegment = validSegments.includes(body.segment as TradeCallSegment)
@@ -811,6 +1012,8 @@ app.post('/api/calls', (req, res) => {
       : undefined;
   const fallbackBlock = callBlocksStore[0] ?? DEFAULT_BLOCKS[0];
   const resolvedBlock = requestedBlock ?? fallbackBlock;
+  const presence = getClientPresenceSnapshot();
+  const targetClientCount = getEligibleActiveClientCount(resolvedBlock.id, broadcastToAll);
 
   const trimmedMessage = typeof body.message === 'string' ? body.message.trim().slice(0, 500) : '';
   const advisorName =
@@ -831,7 +1034,10 @@ app.post('/api/calls', (req, res) => {
     const infoItem: ServerTradeCall = {
       id: randomUUID(),
       blockId: resolvedBlock.id,
-      blockName: resolvedBlock.name,
+      blockName: broadcastToAll ? 'All Clients Broadcast' : resolvedBlock.name,
+      broadcastToAll,
+      targetClientCount,
+      deliveredClientIds: [],
       kind: 'info',
       symbol: headline,
       segment,
@@ -847,8 +1053,12 @@ app.post('/api/calls', (req, res) => {
     };
     tradeCallsStore = [infoItem, ...tradeCallsStore];
     writeCallsStore(tradeCallsStore);
-    broadcastSseEvent('call:created', infoItem, { blockId: infoItem.blockId });
-    res.status(201).json({ call: infoItem });
+    broadcastCallEvent('call:created', infoItem);
+    res.status(201).json({
+      call: infoItem,
+      onlineClientsCount: presence.onlineCount,
+      totalActiveClients: presence.totalActiveClients,
+    });
     return;
   }
 
@@ -883,6 +1093,9 @@ app.post('/api/calls', (req, res) => {
     id: randomUUID(),
     blockId: resolvedBlock.id,
     blockName: resolvedBlock.name,
+    broadcastToAll,
+    targetClientCount,
+    deliveredClientIds: [],
     kind: 'call',
     symbol,
     segment,
@@ -899,9 +1112,13 @@ app.post('/api/calls', (req, res) => {
 
   tradeCallsStore = [newCall, ...tradeCallsStore];
   writeCallsStore(tradeCallsStore);
-  broadcastSseEvent('call:created', newCall, { blockId: newCall.blockId });
+  broadcastCallEvent('call:created', newCall);
 
-  res.status(201).json({ call: newCall });
+  res.status(201).json({
+    call: newCall,
+    onlineClientsCount: presence.onlineCount,
+    totalActiveClients: presence.totalActiveClients,
+  });
 });
 
 app.patch('/api/calls/:id', (req, res) => {
@@ -941,7 +1158,7 @@ app.patch('/api/calls/:id', (req, res) => {
 
   tradeCallsStore[idx] = updated;
   writeCallsStore(tradeCallsStore);
-  broadcastSseEvent('call:updated', updated, { blockId: updated.blockId });
+  broadcastCallEvent('call:updated', updated);
 
   res.json({ call: updated });
 });
@@ -956,7 +1173,7 @@ app.delete('/api/calls/:id', (req, res) => {
   }
   tradeCallsStore = tradeCallsStore.filter((c) => c.id !== id);
   writeCallsStore(tradeCallsStore);
-  broadcastSseEvent('call:deleted', { id }, { blockId: target.blockId });
+  broadcastSseEvent('call:deleted', { id }, { blockId: target.blockId, broadcastToAll: target.broadcastToAll });
   res.json({ deletedId: id });
 });
 
