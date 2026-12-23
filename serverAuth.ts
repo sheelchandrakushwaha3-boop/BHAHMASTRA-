@@ -189,10 +189,13 @@ export function verifyAdminPasscode(password: string, rateKey: string): { ok: bo
   return { ok: false, error: 'Incorrect Admin password.' };
 }
 
+export const SESSION_COOKIE_NAME = 'brahmastra_session';
+export const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
+
 export function createSessionToken(payload: Omit<SessionPayload, 'exp'>): string {
   const full: SessionPayload = {
     ...payload,
-    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    exp: Date.now() + SESSION_MAX_AGE_SEC * 1000,
   };
   const encoded = Buffer.from(JSON.stringify(full), 'utf-8').toString('base64url');
   const sig = crypto
@@ -253,6 +256,44 @@ export function verifySessionToken(
 export function extractBearerToken(authHeader: string | undefined): string | undefined {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return undefined;
   return authHeader.slice(7).trim() || undefined;
+}
+
+export function extractCookieToken(cookieHeader: string | undefined): string | undefined {
+  if (!cookieHeader) return undefined;
+  const segments = cookieHeader.split(';');
+  for (const seg of segments) {
+    const eqIdx = seg.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = seg.slice(0, eqIdx).trim();
+    if (key === SESSION_COOKIE_NAME) {
+      const value = seg.slice(eqIdx + 1).trim();
+      if (!value) return undefined;
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return value;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function buildSessionSetCookie(
+  token: string,
+  options: { isSecure: boolean; clear?: boolean },
+): string {
+  const maxAge = options.clear ? 0 : SESSION_MAX_AGE_SEC;
+  const value = options.clear ? '' : encodeURIComponent(token);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${value}`,
+    'Path=/',
+    `Max-Age=${maxAge}`,
+    'HttpOnly',
+  ];
+  if (options.isSecure) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  }
+  return parts.join('; ');
 }
 
 export function authenticateClientDirect(params: {

@@ -124,8 +124,9 @@ export default function App() {
     normalizeClientId(initialParams?.get('clientId') || ''),
   );
 
-  // Auth & Client Access state (token kept strictly in React memory)
+  // Auth & Client Access state (persisted across reloads via HttpOnly server session cookie)
   const [authSession, setAuthSession] = useState<AuthSession | null>(null);
+  const [sessionReady, setSessionReady] = useState(false);
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [clients, setClients] = useState<ClientAccount[]>([]);
@@ -193,7 +194,7 @@ export default function App() {
     saveWatchlist(watchlist);
   }, [watchlist]);
 
-  const handleLogout = () => {
+  const clearClientAuthState = () => {
     setAuthSession(null);
     setTradeCalls([]);
     setClients([]);
@@ -202,18 +203,32 @@ export default function App() {
     setLoginNotice(null);
   };
 
+  const handleLogout = () => {
+    clearClientAuthState();
+    void fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'X-Requested-With': 'BRAHMASTRA' },
+    }).catch(() => {
+      // Ignore transient logout network errors
+    });
+  };
+
   const fetchProtectedData = async (session: AuthSession) => {
     setCallsLoading(true);
     try {
-      const headers = { Authorization: `Bearer ${session.token}` };
+      const headers: Record<string, string> = { 'X-Requested-With': 'BRAHMASTRA' };
+      if (session.token) headers.Authorization = `Bearer ${session.token}`;
       const [blocksRes, callsRes, clientsRes] = await Promise.all([
-        fetch('/api/blocks', { headers }),
-        fetch('/api/calls', { headers }),
-        session.role === 'admin' ? fetch('/api/clients', { headers }) : Promise.resolve(null),
+        fetch('/api/blocks', { credentials: 'same-origin', headers }),
+        fetch('/api/calls', { credentials: 'same-origin', headers }),
+        session.role === 'admin'
+          ? fetch('/api/clients', { credentials: 'same-origin', headers })
+          : Promise.resolve(null),
       ]);
 
       if (callsRes.status === 401) {
-        handleLogout();
+        clearClientAuthState();
         return;
       }
 
@@ -260,12 +275,18 @@ export default function App() {
   useEffect(() => {
     let active = true;
     Promise.all([
-      fetch('/api/blocks').then((res) => (res.ok ? res.json() : { blocks: [] })),
+      fetch('/api/auth/session', { credentials: 'same-origin' })
+        .then((res) => (res.ok ? res.json() : { session: null }))
+        .catch(() => ({ session: null })),
+      fetch('/api/blocks', { credentials: 'same-origin' }).then((res) =>
+        res.ok ? res.json() : { blocks: [] },
+      ),
       fetch('/api/app-info').then((res) => (res.ok ? res.json() : { appUrl: null })),
       fetch('/api/market/live').then((res) => (res.ok ? res.json() : null)),
     ])
       .then(
-        ([blocksData, appInfo, marketData]: [
+        ([sessionData, blocksData, appInfo, marketData]: [
+          { session?: AuthSession | null },
           { blocks?: CallBlock[] },
           { appUrl?: string | null; isDevPreview?: boolean },
           { snapshot?: LiveMarketSnapshot } | null,
@@ -283,13 +304,19 @@ export default function App() {
           if (marketData?.snapshot) {
             applyLiveMarketSnapshot(marketData.snapshot);
           }
+          if (sessionData.session) {
+            setAuthSession(sessionData.session);
+            void fetchProtectedData(sessionData.session);
+          } else {
+            setCallsLoading(false);
+          }
         },
       )
       .catch(() => {
-        // Keep initial state if offline
+        if (active) setCallsLoading(false);
       })
       .finally(() => {
-        if (active) setCallsLoading(false);
+        if (active) setSessionReady(true);
       });
     return () => {
       active = false;
@@ -314,10 +341,11 @@ export default function App() {
     };
   }, []);
 
-  // Authenticated Trade Call & Admin SSE stream (uses Authorization header, never URL query tokens)
+  // Authenticated Trade Call & Admin SSE stream (uses HttpOnly session cookie or Bearer header)
+  const sessionKey = authSession ? `${authSession.role}:${authSession.clientId ?? 'admin'}` : null;
   useEffect(() => {
+    if (!sessionKey) return;
     const token = authSession?.token;
-    if (!token) return;
 
     let cancelled = false;
     let reconnectTimer: number | null = null;
@@ -384,12 +412,15 @@ export default function App() {
 
     const connectStream = async () => {
       try {
+        const headers: Record<string, string> = { 'X-Requested-With': 'BRAHMASTRA' };
+        if (token) headers.Authorization = `Bearer ${token}`;
         const res = await fetch('/api/calls/stream', {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: 'same-origin',
+          headers,
           signal: controller.signal,
         });
         if (res.status === 401) {
-          handleLogout();
+          clearClientAuthState();
           return;
         }
         if (!res.ok || !res.body) {
@@ -446,7 +477,7 @@ export default function App() {
       }
       controller.abort();
     };
-  }, [authSession?.token]);
+  }, [sessionKey]);
 
   useEffect(() => {
     if (!liveCallToast) return;
@@ -510,7 +541,7 @@ export default function App() {
   };
 
   const authHeaders = (json = false): Record<string, string> => {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { 'X-Requested-With': 'BRAHMASTRA' };
     if (json) headers['Content-Type'] = 'application/json';
     if (authSession?.token) headers.Authorization = `Bearer ${authSession.token}`;
     return headers;
@@ -523,11 +554,12 @@ export default function App() {
     try {
       const res = await fetch('/api/blocks', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: authHeaders(true),
         body: JSON.stringify(payload),
       });
       if (res.status === 401) {
-        handleLogout();
+        clearClientAuthState();
         return { ok: false, error: 'Admin sign-in expired.' };
       }
       const data = (await res.json()) as { block?: CallBlock; error?: string };
@@ -547,10 +579,11 @@ export default function App() {
     try {
       const res = await fetch(`/api/blocks/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
         headers: authHeaders(false),
       });
       if (res.status === 401) {
-        handleLogout();
+        clearClientAuthState();
         return;
       }
       if (res.ok) {
@@ -577,11 +610,12 @@ export default function App() {
     try {
       const res = await fetch('/api/calls', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: authHeaders(true),
         body: JSON.stringify(payload),
       });
       if (res.status === 401) {
-        handleLogout();
+        clearClientAuthState();
         return { ok: false, error: 'Admin sign-in expired.' };
       }
       const data = (await res.json()) as { call?: TradeCall; error?: string };
@@ -615,11 +649,12 @@ export default function App() {
     try {
       const res = await fetch(`/api/calls/${encodeURIComponent(id)}`, {
         method: 'PATCH',
+        credentials: 'same-origin',
         headers: authHeaders(true),
         body: JSON.stringify({ status }),
       });
       if (res.status === 401) {
-        handleLogout();
+        clearClientAuthState();
         return;
       }
       const data = (await res.json()) as { call?: TradeCall };
@@ -635,10 +670,11 @@ export default function App() {
     try {
       const res = await fetch(`/api/calls/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
         headers: authHeaders(false),
       });
       if (res.status === 401) {
-        handleLogout();
+        clearClientAuthState();
         return;
       }
       if (res.ok) {
@@ -658,11 +694,12 @@ export default function App() {
     try {
       const res = await fetch('/api/clients', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: authHeaders(true),
         body: JSON.stringify(payload),
       });
       if (res.status === 401) {
-        handleLogout();
+        clearClientAuthState();
         return { ok: false, error: 'Admin sign-in expired.' };
       }
       const data = (await res.json()) as { client?: ClientAccount; error?: string };
@@ -682,11 +719,12 @@ export default function App() {
     try {
       const res = await fetch(`/api/clients/${encodeURIComponent(id)}`, {
         method: 'PATCH',
+        credentials: 'same-origin',
         headers: authHeaders(true),
         body: JSON.stringify({ active }),
       });
       if (res.status === 401) {
-        handleLogout();
+        clearClientAuthState();
         return;
       }
       const data = (await res.json()) as { client?: ClientAccount };
@@ -702,10 +740,11 @@ export default function App() {
     try {
       const res = await fetch(`/api/clients/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
         headers: authHeaders(false),
       });
       if (res.status === 401) {
-        handleLogout();
+        clearClientAuthState();
         return;
       }
       if (res.ok) {
@@ -1189,6 +1228,11 @@ export default function App() {
           )}
 
           {activeTab === 'calls' && (
+            !sessionReady ? (
+              <div className="bg-white rounded-2xl border border-slate-200/90 p-8 text-center text-sm text-slate-500">
+                Restoring your session...
+              </div>
+            ) : (
             <TradeCallsView
               blocks={callBlocks}
               calls={tradeCalls}
@@ -1216,6 +1260,7 @@ export default function App() {
               onUpdateCallStatus={handleUpdateCallStatus}
               onDeleteCall={handleDeleteCall}
             />
+            )
           )}
 
           {activeTab === 'ai' && (

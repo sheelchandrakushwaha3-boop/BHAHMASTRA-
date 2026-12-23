@@ -8,8 +8,10 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { getCachedMarketSnapshot, getLiveMarketSnapshot } from './serverMarketFeed.ts';
 import {
   authenticateClientDirect,
+  buildSessionSetCookie,
   createSessionToken,
   extractBearerToken,
+  extractCookieToken,
   generateNextClientId,
   getAdminAuthStatus,
   loadClientsStore,
@@ -275,24 +277,65 @@ function broadcastSseEvent(
   }
 }
 
-function resolveRequestSession(req: Request): SessionPayload | null {
-  const token = extractBearerToken(req.headers.authorization);
-  return verifySessionToken(token, clientsStore);
+function isSecureRequest(req: Request): boolean {
+  const protoHeader = req.get('x-forwarded-proto');
+  if (protoHeader) {
+    return protoHeader.split(',')[0].trim().toLowerCase() === 'https';
+  }
+  return Boolean(req.secure);
+}
+
+function isCookieMutationTrusted(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (req.get('x-requested-with')) return true;
+  const origin = req.get('origin');
+  if (!origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = (req.get('x-forwarded-host') || req.get('host') || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
+function resolveRequestSession(req: Request): { session: SessionPayload | null; viaCookie: boolean } {
+  const bearerToken = extractBearerToken(req.headers.authorization);
+  if (bearerToken) {
+    return { session: verifySessionToken(bearerToken, clientsStore), viaCookie: false };
+  }
+  const cookieToken = extractCookieToken(req.headers.cookie);
+  if (cookieToken) {
+    return { session: verifySessionToken(cookieToken, clientsStore), viaCookie: true };
+  }
+  return { session: null, viaCookie: false };
 }
 
 function requireAuth(req: Request, res: Response): SessionPayload | null {
-  const session = resolveRequestSession(req);
+  const { session, viaCookie } = resolveRequestSession(req);
   if (!session) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return null;
+  }
+  if (viaCookie && !isCookieMutationTrusted(req)) {
+    res.status(403).json({ error: 'Untrusted request origin.' });
     return null;
   }
   return session;
 }
 
 function requireAdmin(req: Request, res: Response): SessionPayload | null {
-  const session = resolveRequestSession(req);
+  const { session, viaCookie } = resolveRequestSession(req);
   if (!session) {
     res.status(401).json({ error: 'Admin sign-in required.' });
+    return null;
+  }
+  if (viaCookie && !isCookieMutationTrusted(req)) {
+    res.status(403).json({ error: 'Untrusted request origin.' });
     return null;
   }
   if (session.role !== 'admin') {
@@ -399,9 +442,9 @@ app.get('/api/market/stream', (req, res) => {
   });
 });
 
-// Auth & OTP Routes
+// Auth Routes
 app.get('/api/auth/session', (req, res) => {
-  const session = resolveRequestSession(req);
+  const { session } = resolveRequestSession(req);
   if (!session) {
     res.json({ session: null });
     return;
@@ -416,6 +459,14 @@ app.get('/api/auth/session', (req, res) => {
       allowedBlockIds: session.allowedBlockIds,
     },
   });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionSetCookie('', { isSecure: isSecureRequest(req), clear: true }),
+  );
+  res.json({ ok: true });
 });
 
 app.get('/api/auth/admin/status', (_req, res) => {
@@ -438,9 +489,12 @@ app.post('/api/auth/admin/setup', (req, res) => {
     name: 'Brahmastra Admin',
     allowedBlockIds: ['all'],
   });
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionSetCookie(token, { isSecure: isSecureRequest(req) }),
+  );
   res.status(201).json({
     session: {
-      token,
       role: 'admin',
       name: 'Brahmastra Admin',
       allowedBlockIds: ['all'],
@@ -465,9 +519,12 @@ app.post('/api/auth/admin/login', (req, res) => {
     name: 'Brahmastra Admin',
     allowedBlockIds: ['all'],
   });
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionSetCookie(token, { isSecure: isSecureRequest(req) }),
+  );
   res.json({
     session: {
-      token,
       role: 'admin',
       name: 'Brahmastra Admin',
       allowedBlockIds: ['all'],
@@ -510,10 +567,14 @@ app.post('/api/auth/client/login', (req, res) => {
     allowedBlockIds: result.client.allowedBlockIds,
   });
 
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionSetCookie(token, { isSecure: isSecureRequest(req) }),
+  );
+
   res.json({
     isNewClient: Boolean(result.isNewClient),
     session: {
-      token,
       role: 'client',
       clientId: result.client.clientId,
       name: result.client.name,
@@ -665,7 +726,7 @@ app.get('/api/calls/stream', (req, res) => {
 });
 
 app.get('/api/blocks', (req, res) => {
-  const session = resolveRequestSession(req);
+  const { session } = resolveRequestSession(req);
   if (!session || session.role === 'admin' || session.allowedBlockIds.includes('all')) {
     res.json({ blocks: callBlocksStore });
     return;

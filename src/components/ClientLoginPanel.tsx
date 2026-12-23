@@ -56,7 +56,11 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
     try {
       const res = await fetch('/api/auth/client/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BRAHMASTRA',
+        },
         body: JSON.stringify({
           phone,
           email,
@@ -96,7 +100,11 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BRAHMASTRA',
+        },
         body: JSON.stringify({ password: adminPassword }),
       });
       const data = (await res.json()) as { session?: AuthSession; error?: string };

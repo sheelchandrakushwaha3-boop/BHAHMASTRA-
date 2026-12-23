@@ -249,7 +249,7 @@ export interface ClientAccount {
 }
 
 export interface AuthSession {
-  token: string;
+  token?: string;
   role: 'client' | 'admin';
   clientId?: string;
   name: string;
