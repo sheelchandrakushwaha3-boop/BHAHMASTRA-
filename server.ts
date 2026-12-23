@@ -300,7 +300,11 @@ function getClientPresenceSnapshot(): ClientPresenceSnapshot {
 
 function stripDeliveryForClient(call: ServerTradeCall): ServerTradeCall {
   const { deliveredClientIds: _delivered, targetClientCount: _target, ...safe } = call;
-  return safe;
+  return {
+    ...safe,
+    advisorName: safe.advisorName === 'Brahmastra Admin' ? 'Brahmastra Desk' : safe.advisorName,
+    blockName: safe.broadcastToAll ? 'Broadcast' : safe.blockName,
+  };
 }
 
 function broadcastMarketSseEvent(eventName: string, payload: unknown): void {

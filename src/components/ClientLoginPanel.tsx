@@ -134,7 +134,7 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
                 Client Quick Login
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Enter your Mobile Number and Email ID to read live Admin Trade Calls.
+                Enter your Mobile Number and Email ID to read live Trade Calls &amp; Market Updates.
               </p>
             </div>
           </div>

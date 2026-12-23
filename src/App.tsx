@@ -998,7 +998,11 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-slate-100 space-y-3">
-          <PWAInstallButton shareUrl={clientShareUrl} isDevPreview={isDevPreview} />
+          <PWAInstallButton
+            shareUrl={clientShareUrl}
+            isDevPreview={isDevPreview}
+            showShareControls={authSession?.role === 'admin'}
+          />
           <div className="space-y-1.5 pt-1">
             <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
               <span>NIFTY 50</span>
@@ -1108,7 +1112,13 @@ export default function App() {
 
             {/* Install App CTA on Mobile/Tablet Header */}
             <div className="lg:hidden">
-              <PWAInstallButton shareUrl={clientShareUrl} compact iconOnlyOnMobile isDevPreview={isDevPreview} />
+              <PWAInstallButton
+                shareUrl={clientShareUrl}
+                compact
+                iconOnlyOnMobile
+                isDevPreview={isDevPreview}
+                showShareControls={authSession?.role === 'admin'}
+              />
             </div>
 
             {/* Rupee Market Pulse Trigger */}
@@ -1479,7 +1489,7 @@ export default function App() {
             <div className="min-w-0">
               <div className="text-[11px] font-bold uppercase tracking-wide text-amber-300">
                 {liveCallToast.call.kind === 'info'
-                  ? 'Admin Information'
+                  ? 'Market Update'
                   : liveCallToast.kind === 'new'
                     ? 'New Trade Call Alert'
                     : `Call Update · ${liveCallToast.call.status}`}

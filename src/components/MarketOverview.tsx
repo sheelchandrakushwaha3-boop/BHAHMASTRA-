@@ -536,7 +536,7 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
                 )}
               </div>
               <p className="text-xs text-slate-500 truncate">
-                Live Admin messages, market updates, and trade calls received in real time.
+                Live market updates and trade calls received in real time.
               </p>
             </div>
           </div>
@@ -548,7 +548,7 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
               className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#155EEF] hover:bg-[#1049BE] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
             >
               <Lock className="w-3.5 h-3.5" />
-              <span>Client Login (OTP)</span>
+              <span>Client Login</span>
             </button>
           ) : (
             onOpenCalls && (
@@ -557,7 +557,7 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
                 onClick={onOpenCalls}
                 className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#0F3D8A] hover:bg-[#0A2C66] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
               >
-                Open Inbox
+                Open Calls
               </button>
             )
           )}
@@ -568,7 +568,7 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
             <div className="flex items-start gap-2.5">
               <Lock className="w-4 h-4 text-[#0F3D8A] shrink-0 mt-0.5" />
               <span>
-                Sign in with your <strong>Client ID</strong>, <strong>Mobile Number &amp; OTP</strong> to view live Trade Calls and Admin Updates.
+                Sign in with your <strong>Mobile Number &amp; Email ID</strong> to view live Trade Calls and Market Updates.
               </span>
             </div>
             <button
@@ -576,12 +576,12 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
               onClick={onOpenLogin ?? onOpenCalls}
               className="text-[#155EEF] font-semibold hover:underline whitespace-nowrap shrink-0 text-left sm:text-right"
             >
-              Verify with OTP →
+              Login now →
             </button>
           </div>
         ) : recentCalls.length === 0 ? (
           <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-4 text-xs text-slate-600 flex items-center justify-between gap-3">
-            <span>No live calls or Admin messages yet. Incoming alerts appear here automatically.</span>
+            <span>No live calls or updates yet. Incoming alerts appear here automatically.</span>
             {onOpenCalls && (
               <button
                 type="button"

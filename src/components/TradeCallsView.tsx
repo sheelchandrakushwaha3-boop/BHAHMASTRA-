@@ -478,46 +478,52 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
       {/* Header + Role Switcher */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold text-slate-900">Trade Call Blocks & Live Record</h2>
+          <h2 className="text-xl font-bold text-slate-900">
+            {authSession?.role === 'client' ? 'Live Trade Calls & Updates' : 'Trade Call Blocks & Live Record'}
+          </h2>
           <p className="text-sm text-slate-500 mt-0.5">
-            Send live trade calls or instant market updates from Admin Desk directly to client blocks.
+            {authSession?.role === 'client'
+              ? 'Real-time trade calls and market updates delivered directly to your account.'
+              : 'Send live trade calls or instant market updates from Admin Desk directly to client blocks.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div
-            className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl"
-            role="tablist"
-            aria-label="Trade calls view mode"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={roleView === 'client'}
-              onClick={() => setRoleView('client')}
-              className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                roleView === 'client'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
+          {authSession?.role !== 'client' && (
+            <div
+              className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl"
+              role="tablist"
+              aria-label="Trade calls view mode"
             >
-              Client Feed
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={roleView === 'admin'}
-              onClick={() => setRoleView('admin')}
-              className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                roleView === 'admin'
-                  ? 'bg-[#0F3D8A] text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>Admin Desk</span>
-            </button>
-          </div>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={roleView === 'client'}
+                onClick={() => setRoleView('client')}
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  roleView === 'client'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Client Feed
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={roleView === 'admin'}
+                onClick={() => setRoleView('admin')}
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                  roleView === 'admin'
+                    ? 'bg-[#0F3D8A] text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Admin Desk</span>
+              </button>
+            </div>
+          )}
 
           <button
             type="button"
@@ -577,8 +583,8 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
         <ClientMobileInstallBanner visible />
       )}
 
-      {/* Share Client App Link bar stays at top for Admin or unauthenticated visitors; signed-in clients see live calls first */}
-      {!(roleView === 'client' && authSession) && (
+      {/* Share Client App Link bar is strictly Admin-only */}
+      {isAdminAuthenticated && (
         <ClientDownloadLinkBar
           shareUrl={shareUrl}
           selectedBlockName={selectedBlockObj?.name ?? null}
@@ -1216,7 +1222,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
         ) : filteredCalls.length === 0 ? (
           <div className="py-10 text-center space-y-2">
             <p className="text-sm text-slate-500">No calls or information updates match this filter.</p>
-            {roleView === 'client' && (
+            {roleView === 'client' && isAdminAuthenticated && (
               <button
                 type="button"
                 onClick={() => setRoleView('admin')}
@@ -1260,7 +1266,9 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                         {call.broadcastToAll && (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="font-semibold text-emerald-700">All Clients</span>
+                            <span className="font-semibold text-emerald-700">
+                              {isAdminAuthenticated ? 'All Clients' : 'Broadcast'}
+                            </span>
                           </>
                         )}
                         {call.blockName && !call.broadcastToAll && (
@@ -1276,7 +1284,11 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                           </>
                         )}
                         <span aria-hidden="true">·</span>
-                        <span>{call.advisorName}</span>
+                        <span>
+                          {!isAdminAuthenticated && call.advisorName === 'Brahmastra Admin'
+                            ? 'Brahmastra Desk'
+                            : call.advisorName}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span>{formatCallTime(call.createdAt)}</span>
                       </div>
@@ -1432,18 +1444,9 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
           </div>
         )}
         <p className="text-[11px] text-slate-500 pt-2 border-t border-slate-100">
-          Educational market calls from Admin Desk. Always maintain your Stop Loss and manage position size according to your risk.
+          Educational market calls from BRAHMASTRA Desk. Always maintain your Stop Loss and manage position size according to your risk.
         </p>
       </section>
-
-      {roleView === 'client' && authSession && (
-        <ClientDownloadLinkBar
-          shareUrl={shareUrl}
-          selectedBlockName={selectedBlockObj?.name ?? null}
-          highlightInstall={false}
-          isDevPreview={isDevPreview}
-        />
-      )}
         </>
       )}
     </div>

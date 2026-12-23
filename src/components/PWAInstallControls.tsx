@@ -14,17 +14,19 @@ import {
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 
 interface PWAInstallButtonProps {
-  shareUrl: string;
+  shareUrl?: string;
   compact?: boolean;
   iconOnlyOnMobile?: boolean;
   isDevPreview?: boolean;
+  showShareControls?: boolean;
 }
 
 export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
-  shareUrl,
+  shareUrl = '',
   compact = false,
   iconOnlyOnMobile = false,
   isDevPreview = false,
+  showShareControls = false,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [guideOpen, setGuideOpen] = useState(false);
@@ -122,79 +124,87 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
             ) : (
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs text-slate-700 space-y-1.5 leading-relaxed">
                 <div className="font-bold text-slate-900">Android Chrome & Desktop</div>
-                <p>1. Open the client link in your phone or desktop Chrome/Edge browser.</p>
+                <p>1. Open this app in your phone or desktop Chrome/Edge browser.</p>
                 <p>2. Tap the browser menu (<strong>⋮</strong>) and choose <strong>Install app</strong> or <strong>Add to Home screen</strong>.</p>
-                <p>3. Clients receive live call alerts and full Trade Record access.</p>
+                <p>3. Open BRAHMASTRA from your home screen for instant live call alerts.</p>
               </div>
             )}
 
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-slate-700">Client App Share &amp; Install Link</div>
-              {isDevPreview && (
-                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-950 flex items-start gap-2 leading-relaxed">
-                  <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
-                  <span>
-                    Make sure the app is <strong>Published</strong> in AI Studio before sharing so clients can open this link directly on any phone without Google sign-in.
-                  </span>
+            {showShareControls && shareUrl && (
+              <>
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-slate-700">Client App Share &amp; Install Link</div>
+                  {isDevPreview && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-950 flex items-start gap-2 leading-relaxed">
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                      <span>
+                        Make sure the app is <strong>Published</strong> in AI Studio before sharing so clients can open this link directly on any phone without Google sign-in.
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={shareUrl}
+                      aria-label="Client app download link"
+                      className="flex-1 min-h-[38px] px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl text-slate-700 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCopy}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#155EEF] hover:bg-[#1049BE] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                    >
+                      {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copied ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
                 </div>
-              )}
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  readOnly
-                  value={shareUrl}
-                  aria-label="Client app download link"
-                  className="flex-1 min-h-[38px] px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl text-slate-700 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={handleCopy}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#155EEF] hover:bg-[#1049BE] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
-                >
-                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copied ? 'Copied' : 'Copy'}</span>
-                </button>
-              </div>
-            </div>
 
-            <div className="rounded-xl bg-blue-50/70 border border-blue-200 p-3 text-[11px] text-slate-700 space-y-1.5 leading-relaxed">
-              <div className="font-bold text-[#0F3D8A]">Need an Android .APK file for WhatsApp/Telegram?</div>
-              <p>
-                Copy your live <strong>Published</strong> link above and paste it on <strong>PWABuilder</strong> to package BRAHMASTRA into an installable Android <code className="font-mono">.apk</code> file in 1 minute.
-              </p>
-              <a
-                href="https://www.pwabuilder.com/"
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={handleCopy}
-                className="inline-flex items-center gap-1 font-semibold text-[#155EEF] hover:underline"
-              >
-                <span>Copy Link &amp; Open PWABuilder (.APK Generator)</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
-            </div>
+                <div className="rounded-xl bg-blue-50/70 border border-blue-200 p-3 text-[11px] text-slate-700 space-y-1.5 leading-relaxed">
+                  <div className="font-bold text-[#0F3D8A]">Need an Android .APK file for WhatsApp/Telegram?</div>
+                  <p>
+                    Copy your live <strong>Published</strong> link above and paste it on <strong>PWABuilder</strong> to package BRAHMASTRA into an installable Android <code className="font-mono">.apk</code> file in 1 minute.
+                  </p>
+                  <a
+                    href="https://www.pwabuilder.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={handleCopy}
+                    className="inline-flex items-center gap-1 font-semibold text-[#155EEF] hover:underline"
+                  >
+                    <span>Copy Link &amp; Open PWABuilder (.APK Generator)</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              </>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <a
-                  href={`https://wa.me/?text=${encodeURIComponent(`Join BRAHMASTRA Live Trade Calls App — open & install on your phone: ${shareUrl}`)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                >
-                  <Share2 className="w-3.5 h-3.5" />
-                  <span>WhatsApp</span>
-                </a>
-                <a
-                  href={`https://t.me/share/url?url=${encodeURIComponent(shareUrl)}&text=${encodeURIComponent('Join BRAHMASTRA Live Trade Calls App — open & install on your phone:')}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>Telegram</span>
-                </a>
-              </div>
+              {showShareControls && shareUrl ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={`https://wa.me/?text=${encodeURIComponent(`Join BRAHMASTRA Live Trade Calls App — open & install on your phone: ${shareUrl}`)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>WhatsApp</span>
+                  </a>
+                  <a
+                    href={`https://t.me/share/url?url=${encodeURIComponent(shareUrl)}&text=${encodeURIComponent('Join BRAHMASTRA Live Trade Calls App — open & install on your phone:')}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Telegram</span>
+                  </a>
+                </div>
+              ) : (
+                <div />
+              )}
               <button
                 type="button"
                 onClick={() => setGuideOpen(false)}
@@ -316,7 +326,7 @@ export const ClientDownloadLinkBar: React.FC<ClientDownloadLinkBarProps> = ({
           <span>Make .APK</span>
         </a>
 
-        <PWAInstallButton shareUrl={shareUrl} compact isDevPreview={isDevPreview} />
+        <PWAInstallButton shareUrl={shareUrl} compact isDevPreview={isDevPreview} showShareControls />
       </div>
     </section>
   );
