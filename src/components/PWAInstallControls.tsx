@@ -166,9 +166,10 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                 href="https://www.pwabuilder.com/"
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={handleCopy}
                 className="inline-flex items-center gap-1 font-semibold text-[#155EEF] hover:underline"
               >
-                <span>Open PWABuilder (.APK Generator)</span>
+                <span>Copy Link &amp; Open PWABuilder (.APK Generator)</span>
                 <ExternalLink className="w-3 h-3" />
               </a>
             </div>
@@ -257,8 +258,8 @@ export const ClientDownloadLinkBar: React.FC<ClientDownloadLinkBarProps> = ({
               : 'Share Client App Link & Mobile Install'}
           </div>
           <p className={`text-xs leading-relaxed ${highlightInstall ? 'text-blue-100' : 'text-slate-500'}`}>
-            Send this shared link to clients on WhatsApp or Telegram. On mobile, tap <strong>Install App</strong> (or Chrome ⋮ → Add to Home screen) for instant icon &amp; alerts.
-            {isDevPreview ? ' Make sure your app is Published so external phones can open it without sign-in.' : ''}
+            Send this link to clients on WhatsApp or Telegram. On mobile, clients open it, install the app (or use <strong>Make .APK</strong>), and log in with <strong>Mobile Number + OTP</strong> to read live Admin Calls.
+            {isDevPreview ? ' Publish the app first so clients can open it without Google sign-in.' : ''}
           </p>
         </div>
       </div>
@@ -285,7 +286,7 @@ export const ClientDownloadLinkBar: React.FC<ClientDownloadLinkBarProps> = ({
         </div>
 
         <a
-          href={`https://wa.me/?text=${encodeURIComponent(`Join BRAHMASTRA Trade Calls App — open & install on your phone: ${shareUrl}`)}`}
+          href={`https://wa.me/?text=${encodeURIComponent(`BRAHMASTRA Live Trade Calls App\nOpen link on mobile, install the app, and login with your Mobile Number & OTP to get live Admin calls:\n${shareUrl}`)}`}
           target="_blank"
           rel="noopener noreferrer"
           className="min-h-[38px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
@@ -304,8 +305,113 @@ export const ClientDownloadLinkBar: React.FC<ClientDownloadLinkBarProps> = ({
           <span>Telegram</span>
         </a>
 
+        <a
+          href="https://www.pwabuilder.com/"
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={handleCopy}
+          className="min-h-[38px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+        >
+          <ExternalLink className="w-3.5 h-3.5 text-[#155EEF]" />
+          <span>Make .APK</span>
+        </a>
+
         <PWAInstallButton shareUrl={shareUrl} compact isDevPreview={isDevPreview} />
       </div>
+    </section>
+  );
+};
+
+interface ClientMobileInstallBannerProps {
+  visible: boolean;
+}
+
+export const ClientMobileInstallBanner: React.FC<ClientMobileInstallBannerProps> = ({ visible }) => {
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const [dismissed, setDismissed] = useState(false);
+  const [showSteps, setShowSteps] = useState(false);
+
+  if (!visible || isInstalled || dismissed) {
+    return null;
+  }
+
+  const handleInstallTap = async () => {
+    if (isInstallable) {
+      const accepted = await install();
+      if (accepted) return;
+    }
+    setShowSteps((prev) => !prev);
+  };
+
+  return (
+    <section
+      aria-label="Download mobile app"
+      className="rounded-2xl bg-[#07142B] text-white border border-amber-400/60 p-4 sm:p-5 space-y-3 shadow-sm"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-11 h-11 rounded-xl overflow-hidden border border-amber-400/60 bg-[#0A1E46] shrink-0">
+            <img
+              src="/assets/aistudio/10_ba6263f1.jpeg"
+              alt="BRAHMASTRA"
+              className="w-full h-full object-cover"
+            />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm sm:text-base font-bold text-white">
+              Download BRAHMASTRA Mobile App
+            </div>
+            <p className="text-xs text-blue-100 mt-0.5 leading-relaxed">
+              Step 1: Install this app on your phone (if opened inside WhatsApp, tap <strong>⋮ → Open in Chrome</strong>). Step 2: Login below using your <strong>Mobile Number</strong> &amp; <strong>OTP</strong>.
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setDismissed(true)}
+          aria-label="Dismiss mobile download prompt"
+          className="p-1.5 rounded-lg text-blue-200 hover:text-white hover:bg-white/10 shrink-0"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2.5">
+        <button
+          type="button"
+          onClick={handleInstallTap}
+          className="min-h-[42px] px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-amber-950 text-xs sm:text-sm font-bold inline-flex items-center gap-2 transition-colors"
+        >
+          <Download className="w-4 h-4 shrink-0" />
+          <span>{isInstallable ? 'Install Mobile App Now' : 'Download / Install Mobile App'}</span>
+        </button>
+        {!isInstallable && (
+          <span className="text-[11px] text-blue-200">
+            {isIOS ? 'Tap Safari Share → Add to Home Screen' : 'Or tap Chrome menu (⋮) → Install app'}
+          </span>
+        )}
+      </div>
+
+      {showSteps && (
+        <div className="rounded-xl bg-white/10 border border-white/15 p-3 text-xs text-blue-50 space-y-1 leading-relaxed">
+          {isIOS ? (
+            <>
+              <div className="font-bold text-amber-300">iPhone / iPad Install Steps:</div>
+              <p>1. Tap the <strong>Share</strong> icon at the bottom of Safari.</p>
+              <p>2. Tap <strong>Add to Home Screen</strong> → <strong>Add</strong>.</p>
+              <p>3. Open the BRAHMASTRA icon from your home screen and login with Mobile Number + OTP.</p>
+            </>
+          ) : (
+            <>
+              <div className="font-bold text-amber-300">Android Mobile Install Steps:</div>
+              <p>1. If opened inside WhatsApp, tap <strong>⋮</strong> → <strong>Open in Chrome</strong>.</p>
+              <p>2. Tap Chrome menu (<strong>⋮</strong>) → <strong>Install app</strong> or <strong>Add to Home screen</strong>.</p>
+              <p>3. Open BRAHMASTRA from your phone home screen and login with Mobile Number + OTP.</p>
+            </>
+          )}
+        </div>
+      )}
     </section>
   );
 };

@@ -1,5 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, Phone, ShieldCheck, Smartphone, User, UserCheck } from 'lucide-react';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  KeyRound,
+  Lock,
+  MessageSquare,
+  Phone,
+  ShieldCheck,
+  Smartphone,
+  User,
+  UserCheck,
+} from 'lucide-react';
 import type { AuthSession } from '../types/market';
 
 interface ClientLoginPanelProps {
@@ -16,9 +27,15 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
   onAuthenticated,
 }) => {
   const [tab, setTab] = useState<'login' | 'admin'>(defaultTab);
-  const [name, setName] = useState('');
+  const [step, setStep] = useState<'phone' | 'otp'>('phone');
   const [phone, setPhone] = useState('');
+  const [name, setName] = useState('');
+  const [otp, setOtp] = useState('');
   const [clientId, setClientId] = useState(initialClientId);
+  const [maskedPhone, setMaskedPhone] = useState('');
+  const [delivery, setDelivery] = useState<'sms' | 'whatsapp_admin' | null>(null);
+  const [deliveryNote, setDeliveryNote] = useState<string | null>(null);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -31,6 +48,14 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
       setClientId(initialClientId);
     }
   }, [initialClientId]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setTimeout(() => {
+      setResendCooldown((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [resendCooldown]);
 
   useEffect(() => {
     if (tab !== 'admin') return;
@@ -49,17 +74,68 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
     setError(null);
   };
 
-  const handleClientLogin = async (e: React.FormEvent) => {
+  const requestOtpCode = async () => {
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await fetch('/api/auth/client/request-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone,
+          name: name.trim() || undefined,
+          clientId: clientId.trim() || undefined,
+        }),
+      });
+      const rawText = await res.text();
+      let data: {
+        ok?: boolean;
+        maskedPhone?: string;
+        delivery?: 'sms' | 'whatsapp_admin';
+        deliveryNote?: string;
+        cooldownSec?: number;
+        error?: string;
+      } = {};
+      try {
+        data = JSON.parse(rawText) as typeof data;
+      } catch {
+        setError(`Server error (${res.status}). Please refresh and try again.`);
+        return;
+      }
+      if (!res.ok || !data.ok) {
+        setError(data.error ?? 'Could not send OTP right now.');
+        return;
+      }
+      setMaskedPhone(data.maskedPhone ?? phone);
+      setDelivery(data.delivery ?? 'whatsapp_admin');
+      setDeliveryNote(data.deliveryNote ?? null);
+      setResendCooldown(data.cooldownSec ?? 30);
+      setOtp('');
+      setStep('otp');
+    } catch {
+      setError('Network error while requesting OTP.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRequestOtpSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void requestOtpCode();
+  };
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/client/login', {
+      const res = await fetch('/api/auth/client/verify-otp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name,
           phone,
+          otp,
+          name: name.trim() || undefined,
           clientId: clientId.trim() || undefined,
         }),
       });
@@ -76,12 +152,12 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
         return;
       }
       if (!res.ok || !data.session) {
-        setError(data.error ?? 'Could not sign in.');
+        setError(data.error ?? 'Invalid OTP. Please check and try again.');
         return;
       }
       onAuthenticated(data.session, { isNewClient: data.isNewClient });
     } catch {
-      setError('Network error while signing in.');
+      setError('Network error while verifying OTP.');
     } finally {
       setLoading(false);
     }
@@ -123,10 +199,10 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
             </div>
             <div>
               <h3 className="text-base sm:text-lg font-bold text-slate-900">
-                Client Quick Login
+                Client Mobile OTP Login
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Enter your Name and Mobile Number to unlock live Trade Calls and Admin alerts instantly.
+                Enter your Mobile Number and verify 6-digit OTP to read live Admin Trade Calls.
               </p>
             </div>
           </div>
@@ -149,7 +225,7 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
           }`}
         >
           <UserCheck className="w-3.5 h-3.5" />
-          <span>Client Login</span>
+          <span>Client OTP Login</span>
         </button>
 
         <button
@@ -168,9 +244,9 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
         </button>
       </div>
 
-      {/* DIRECT CLIENT LOGIN: NAME + MOBILE NUMBER */}
-      {tab === 'login' && (
-        <form onSubmit={handleClientLogin} className="space-y-3">
+      {/* CLIENT STEP 1: MOBILE NUMBER */}
+      {tab === 'login' && step === 'phone' && (
+        <form onSubmit={handleRequestOtpSubmit} className="space-y-3">
           {clientId && (
             <div className="rounded-xl bg-blue-50 border border-blue-200 px-3 py-2 text-xs text-blue-900 flex items-center justify-between gap-2">
               <span>
@@ -188,24 +264,6 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label htmlFor="client-name" className="block text-xs font-semibold text-slate-700 mb-1">
-                Client Name
-              </label>
-              <div className="relative">
-                <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  id="client-name"
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g. Rahul Sharma"
-                  className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
-                />
-              </div>
-            </div>
-
-            <div>
               <label htmlFor="client-phone" className="block text-xs font-semibold text-slate-700 mb-1">
                 Mobile Number
               </label>
@@ -215,11 +273,29 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
                   id="client-phone"
                   type="tel"
                   inputMode="numeric"
+                  autoComplete="tel"
                   required
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
                   placeholder="10-digit mobile number"
                   className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm font-mono border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="client-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                Name (Optional)
+              </label>
+              <div className="relative">
+                <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  id="client-name"
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g. Rahul Sharma"
+                  className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
                 />
               </div>
             </div>
@@ -234,10 +310,99 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
           <button
             type="submit"
             disabled={loading}
-            className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#155EEF] hover:bg-[#1049BE] disabled:opacity-50 text-white text-sm font-semibold transition-colors"
+            className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#155EEF] hover:bg-[#1049BE] disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
           >
-            {loading ? 'Logging in...' : 'Login & View Calls'}
+            <KeyRound className="w-4 h-4" />
+            <span>{loading ? 'Sending OTP...' : 'Send OTP'}</span>
           </button>
+        </form>
+      )}
+
+      {/* CLIENT STEP 2: ENTER 6-DIGIT OTP */}
+      {tab === 'login' && step === 'otp' && (
+        <form onSubmit={handleVerifyOtp} className="space-y-3">
+          {delivery === 'sms' ? (
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold">OTP sent via SMS to +91 {maskedPhone}</div>
+                <p className="mt-0.5">Enter the 6-digit code received on your phone (valid for 5 minutes).</p>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2">
+              <MessageSquare className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold">OTP Ready for +91 {maskedPhone}</div>
+                <p className="mt-0.5">
+                  Admin Desk has received your live OTP request to send on WhatsApp. Enter the 6-digit OTP below once received.
+                </p>
+                {deliveryNote && (
+                  <p className="mt-1 text-[11px] text-amber-800">{deliveryNote}</p>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label htmlFor="client-otp" className="block text-xs font-semibold text-slate-700 mb-1">
+              Enter 6-Digit OTP
+            </label>
+            <div className="relative">
+              <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                id="client-otp"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                required
+                autoFocus
+                value={otp}
+                onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="6-digit OTP"
+                className="w-full min-h-[46px] pl-9 pr-3 py-2 text-lg tracking-[0.28em] font-mono font-bold text-slate-900 border border-slate-200 rounded-xl focus:outline-none focus:border-[#155EEF]"
+              />
+            </div>
+          </div>
+
+          {error && (
+            <div role="alert" className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs font-medium text-rose-700">
+              {error}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={loading || otp.length !== 6}
+            className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold transition-colors"
+          >
+            {loading ? 'Verifying OTP...' : 'Verify OTP & View Calls'}
+          </button>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setStep('phone');
+                setOtp('');
+                setError(null);
+              }}
+              className="inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-slate-900"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Change Number</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={loading || resendCooldown > 0}
+              onClick={() => void requestOtpCode()}
+              className="font-semibold text-[#155EEF] hover:underline disabled:text-slate-400 disabled:no-underline"
+            >
+              {resendCooldown > 0 ? `Resend OTP in ${resendCooldown}s` : 'Resend OTP'}
+            </button>
+          </div>
         </form>
       )}
 
@@ -249,14 +414,14 @@ export const ClientLoginPanel: React.FC<ClientLoginPanelProps> = ({
               <div>
                 <div className="font-bold text-slate-900">First-Time Admin Password Setup</div>
                 <p className="mt-0.5">
-                  Create an Admin password (min 6 characters) to protect Trade Call broadcasting and Client ID management.
+                  Create an Admin password (min 6 characters) to protect Trade Call broadcasting, WhatsApp OTP approval, and Client ID management.
                 </p>
               </div>
             ) : (
               <div>
                 <div className="font-bold text-slate-900">Admin Desk Sign In</div>
                 <p className="mt-0.5">
-                  Enter your Admin password to send Trade Calls, broadcast messages, and manage Client IDs.
+                  Enter your Admin password to send Trade Calls, send client OTPs on WhatsApp, and manage Client IDs.
                 </p>
               </div>
             )}

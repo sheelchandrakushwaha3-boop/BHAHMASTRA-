@@ -32,7 +32,7 @@ import { MutualFundsView } from './components/MutualFundsView';
 import { MySpaceView } from './components/MySpaceView';
 import { StockDetailModal } from './components/StockDetailModal';
 import { TradeCallsView } from './components/TradeCallsView';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallControls';
+import { ClientMobileInstallBanner, OfflineIndicator, PWAInstallButton } from './components/PWAInstallControls';
 import { FII_DII_HISTORY, INDICES_DATA, SECTORS_LIST, STOCKS_DATA } from './data/marketData';
 import type {
   AuthSession,
@@ -41,6 +41,7 @@ import type {
   ExploreModuleId,
   LiveMarketSnapshot,
   MainTab,
+  PendingOtpRequest,
   StockItem,
   TradeCall,
   TradeCallAction,
@@ -129,6 +130,8 @@ export default function App() {
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [clients, setClients] = useState<ClientAccount[]>([]);
+  const [pendingOtps, setPendingOtps] = useState<PendingOtpRequest[]>([]);
+  const [smsConfigured, setSmsConfigured] = useState(false);
 
   // Live Call Blocks, Trade Calls & Client Notifications state
   const [callBlocks, setCallBlocks] = useState<CallBlock[]>([]);
@@ -197,19 +200,46 @@ export default function App() {
     setAuthSession(null);
     setTradeCalls([]);
     setClients([]);
+    setPendingOtps([]);
     setUnreadCallsCount(0);
     setLiveCallToast(null);
     setLoginNotice(null);
+  };
+
+  const fetchPendingOtps = async (tokenOverride?: string) => {
+    const token = tokenOverride ?? authSession?.token;
+    if (!token) return;
+    try {
+      const res = await fetch('/api/auth/admin/pending-otps', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        smsConfigured?: boolean;
+        pendingOtps?: PendingOtpRequest[];
+      };
+      if (typeof data.smsConfigured === 'boolean') {
+        setSmsConfigured(data.smsConfigured);
+      }
+      if (Array.isArray(data.pendingOtps)) {
+        setPendingOtps(data.pendingOtps);
+      }
+    } catch {
+      // Ignore transient network errors
+    }
   };
 
   const fetchProtectedData = async (session: AuthSession) => {
     setCallsLoading(true);
     try {
       const headers = { Authorization: `Bearer ${session.token}` };
-      const [blocksRes, callsRes, clientsRes] = await Promise.all([
+      const [blocksRes, callsRes, clientsRes, otpsRes] = await Promise.all([
         fetch('/api/blocks', { headers }),
         fetch('/api/calls', { headers }),
         session.role === 'admin' ? fetch('/api/clients', { headers }) : Promise.resolve(null),
+        session.role === 'admin'
+          ? fetch('/api/auth/admin/pending-otps', { headers })
+          : Promise.resolve(null),
       ]);
 
       if (callsRes.status === 401) {
@@ -236,6 +266,19 @@ export default function App() {
           clients?: ClientAccount[];
         };
         if (Array.isArray(clientData.clients)) setClients(clientData.clients);
+      }
+
+      if (otpsRes && otpsRes.ok) {
+        const otpData = (await otpsRes.json()) as {
+          smsConfigured?: boolean;
+          pendingOtps?: PendingOtpRequest[];
+        };
+        if (typeof otpData.smsConfigured === 'boolean') {
+          setSmsConfigured(otpData.smsConfigured);
+        }
+        if (Array.isArray(otpData.pendingOtps)) {
+          setPendingOtps(otpData.pendingOtps);
+        }
       }
     } catch {
       // Keep existing state if offline
@@ -376,6 +419,14 @@ export default function App() {
         } else if (eventName === 'client:created') {
           const client = JSON.parse(rawData) as ClientAccount;
           setClients((prev) => (prev.some((c) => c.id === client.id) ? prev : [client, ...prev]));
+        } else if (eventName === 'otp:requested') {
+          const req = JSON.parse(rawData) as PendingOtpRequest;
+          setPendingOtps((prev) => [req, ...prev.filter((item) => item.phone !== req.phone)]);
+        } else if (eventName === 'otp:cleared') {
+          const payload = JSON.parse(rawData) as { phone?: string };
+          if (payload.phone) {
+            setPendingOtps((prev) => prev.filter((item) => item.phone !== payload.phone));
+          }
         }
       } catch {
         // Ignore malformed SSE payload
@@ -652,6 +703,7 @@ export default function App() {
   const handleCreateClient = async (payload: {
     name: string;
     phone: string;
+    email?: string;
     clientId?: string;
   }): Promise<{ ok: boolean; client?: ClientAccount; error?: string }> => {
     try {
@@ -1017,7 +1069,7 @@ export default function App() {
 
                 {!authSession ? (
                   <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-700 space-y-2">
-                    <p>Sign in with your Name and Mobile Number to view private Trade Call alerts.</p>
+                    <p>Sign in with your Mobile Number and OTP to view live Trade Calls and alerts.</p>
                     <button
                       type="button"
                       onClick={() => {
@@ -1128,6 +1180,12 @@ export default function App() {
             </div>
           )}
 
+          {activeTab !== 'calls' && highlightInstallPrompt && (
+            <div className="mb-4">
+              <ClientMobileInstallBanner visible />
+            </div>
+          )}
+
           {activeTab === 'market' && !activeExplore && (
             <MarketOverview
               indices={liveMarket.indices}
@@ -1200,6 +1258,9 @@ export default function App() {
               onAuthenticated={handleAuthenticated}
               onLogout={handleLogout}
               clients={clients}
+              pendingOtps={pendingOtps}
+              smsConfigured={smsConfigured}
+              onRefreshPendingOtps={() => void fetchPendingOtps()}
               onCreateClient={handleCreateClient}
               onToggleClientActive={handleToggleClientActive}
               onDeleteClient={handleDeleteClient}

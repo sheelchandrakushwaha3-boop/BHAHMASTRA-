@@ -24,6 +24,29 @@ export function normalizeClientId(raw: string): string {
     .slice(0, 20);
 }
 
+export function normalizeEmail(raw: string): string | null {
+  const email = raw.trim().toLowerCase();
+  if (!email || email.length > 120) return null;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return null;
+  }
+  return email;
+}
+
+export function deriveNameFromEmail(email: string): string {
+  const local = email.split('@')[0] ?? '';
+  const cleaned = local
+    .replace(/[._-]+/g, ' ')
+    .replace(/[^a-zA-Z\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 3)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ');
+  return cleaned.length >= 2 ? cleaned : 'Brahmastra Client';
+}
+
 export function maskMobileNumber(phone: string): string {
   const norm = normalizeIndianPhone(phone);
   if (!norm) return phone;

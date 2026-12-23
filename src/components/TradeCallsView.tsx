@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   BellRing,
+  Check,
   CheckCircle2,
+  Copy,
   FolderPlus,
   Info,
   Layers,
@@ -24,6 +26,7 @@ import type {
   AuthSession,
   CallBlock,
   ClientAccount,
+  PendingOtpRequest,
   TradeCall,
   TradeCallAction,
   TradeCallKind,
@@ -41,7 +44,7 @@ import {
 } from '../utils/tradeCallLogic';
 import { AdminClientManager } from './AdminClientManager';
 import { ClientLoginPanel } from './ClientLoginPanel';
-import { ClientDownloadLinkBar } from './PWAInstallControls';
+import { ClientDownloadLinkBar, ClientMobileInstallBanner } from './PWAInstallControls';
 
 interface TradeCallsViewProps {
   blocks: CallBlock[];
@@ -61,9 +64,13 @@ interface TradeCallsViewProps {
   onAuthenticated: (session: AuthSession, meta?: { isNewClient?: boolean }) => void;
   onLogout: () => void;
   clients: ClientAccount[];
+  pendingOtps: PendingOtpRequest[];
+  smsConfigured: boolean;
+  onRefreshPendingOtps: () => void;
   onCreateClient: (payload: {
     name: string;
     phone: string;
+    email?: string;
     clientId?: string;
   }) => Promise<{ ok: boolean; client?: ClientAccount; error?: string }>;
   onToggleClientActive: (id: string, active: boolean) => Promise<void>;
@@ -161,6 +168,9 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
   onAuthenticated,
   onLogout,
   clients,
+  pendingOtps,
+  smsConfigured,
+  onRefreshPendingOtps,
   onCreateClient,
   onToggleClientActive,
   onDeleteClient,
@@ -186,6 +196,21 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
   const [kindFilter, setKindFilter] = useState<'all' | TradeCallKind>('all');
   const [statusFilter, setStatusFilter] = useState<'All' | TradeCallStatus>('All');
   const [search, setSearch] = useState('');
+  const [copiedCallId, setCopiedCallId] = useState<string | null>(null);
+
+  const handleCopyCall = async (call: TradeCall) => {
+    const isInfo = (call.kind ?? 'call') === 'info' || call.status === 'Info';
+    const text = isInfo
+      ? `BRAHMASTRA INFO · ${call.symbol}\n${call.message}`
+      : `BRAHMASTRA ${call.action} CALL: ${call.symbol} (${call.segment})\nEntry: ${formatINR(call.entryPrice)} | Target: ${formatINR(call.targetPrice)} | SL: ${formatINR(call.stopLoss)}${call.message ? `\nNote: ${call.message}` : ''}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedCallId(call.id);
+      window.setTimeout(() => setCopiedCallId(null), 1800);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
 
   // Admin Quick Message & Info Bar state
   const [quickTitle, setQuickTitle] = useState('');
@@ -495,7 +520,7 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
               <div className="text-xs text-slate-500">
                 {authSession.role === 'admin'
                   ? 'Full broadcast & Client ID management unlocked'
-                  : `Mobile verified (${authSession.phone}) · Live Trade Calls active`}
+                  : `Mobile: ${authSession.phone}${authSession.email ? ` · ${authSession.email}` : ''} · Live Trade Calls active`}
               </div>
             </div>
           </div>
@@ -511,13 +536,20 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
         </div>
       )}
 
-      {/* Share Client App Link & One-Tap Download Bar */}
-      <ClientDownloadLinkBar
-        shareUrl={shareUrl}
-        selectedBlockName={selectedBlockObj?.name ?? null}
-        highlightInstall={highlightInstallPrompt}
-        isDevPreview={isDevPreview}
-      />
+      {/* Automatic Mobile App Download Banner when unauthenticated client opens shared link */}
+      {roleView === 'client' && !authSession && (
+        <ClientMobileInstallBanner visible />
+      )}
+
+      {/* Share Client App Link bar stays at top for Admin or unauthenticated visitors; signed-in clients see live calls first */}
+      {!(roleView === 'client' && authSession) && (
+        <ClientDownloadLinkBar
+          shareUrl={shareUrl}
+          selectedBlockName={selectedBlockObj?.name ?? null}
+          highlightInstall={highlightInstallPrompt}
+          isDevPreview={isDevPreview}
+        />
+      )}
 
       {/* Gate Client Feed when unauthenticated */}
       {roleView === 'client' && !canViewPrivateFeed && (
@@ -1066,11 +1098,14 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
         </section>
       )}
 
-      {/* Admin Desk: Client Login IDs Manager */}
+      {/* Admin Desk: Client Login IDs & Live WhatsApp OTP Manager */}
       {roleView === 'admin' && isAdminAuthenticated && (
         <AdminClientManager
           clients={clients}
+          pendingOtps={pendingOtps}
+          smsConfigured={smsConfigured}
           publicOrigin={publicOrigin}
+          onRefreshPendingOtps={onRefreshPendingOtps}
           onCreateClient={onCreateClient}
           onToggleClientActive={onToggleClientActive}
           onDeleteClient={onDeleteClient}
@@ -1202,48 +1237,62 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
                       )}
                     </div>
 
-                    {!isInfo && (
-                      <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0">
-                        <span
-                          className={`text-xs font-bold ${
-                            call.status === 'Active'
-                              ? 'text-[#155EEF]'
-                              : call.status === 'Target Hit'
-                                ? 'text-emerald-700'
-                                : call.status === 'SL Hit'
-                                  ? 'text-rose-700'
-                                  : 'text-slate-600'
-                          }`}
-                        >
-                          Status: {call.status}
-                        </span>
-                        {outcomePct !== null && (
+                    <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0">
+                      {!isInfo && (
+                        <>
                           <span
-                            className={`text-sm font-bold font-mono tabular-nums ${
-                              outcomePct >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                            className={`text-xs font-bold ${
+                              call.status === 'Active'
+                                ? 'text-[#155EEF]'
+                                : call.status === 'Target Hit'
+                                  ? 'text-emerald-700'
+                                  : call.status === 'SL Hit'
+                                    ? 'text-rose-700'
+                                    : 'text-slate-600'
                             }`}
                           >
-                            {formatSignedChange(outcomePct)}%
+                            Status: {call.status}
                           </span>
+                          {outcomePct !== null && (
+                            <span
+                              className={`text-sm font-bold font-mono tabular-nums ${
+                                outcomePct >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                              }`}
+                            >
+                              {formatSignedChange(outcomePct)}%
+                            </span>
+                          )}
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyCall(call)}
+                        className="min-h-[30px] px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                      >
+                        {copiedCallId === call.id ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
                         )}
-                      </div>
-                    )}
+                        <span>{copiedCallId === call.id ? 'Copied' : 'Copy Call'}</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Price Levels (Trade Calls only) */}
                   {!isInfo && (
-                    <div className="grid grid-cols-3 gap-3 bg-slate-50 rounded-xl p-3 font-mono tabular-nums text-xs sm:text-sm">
+                    <div className="grid grid-cols-3 gap-3 bg-slate-50 border border-slate-100 rounded-xl p-3 font-mono tabular-nums text-xs sm:text-sm">
                       <div>
                         <div className="text-slate-500 font-sans text-xs">Entry</div>
-                        <div className="font-bold text-slate-900 mt-0.5">{formatINR(call.entryPrice)}</div>
+                        <div className="font-bold text-slate-900 mt-0.5 text-sm sm:text-base">{formatINR(call.entryPrice)}</div>
                       </div>
                       <div>
                         <div className="text-slate-500 font-sans text-xs">Target</div>
-                        <div className="font-bold text-emerald-700 mt-0.5">{formatINR(call.targetPrice)}</div>
+                        <div className="font-bold text-emerald-700 mt-0.5 text-sm sm:text-base">{formatINR(call.targetPrice)}</div>
                       </div>
                       <div>
                         <div className="text-slate-500 font-sans text-xs">Stop Loss</div>
-                        <div className="font-bold text-rose-700 mt-0.5">{formatINR(call.stopLoss)}</div>
+                        <div className="font-bold text-rose-700 mt-0.5 text-sm sm:text-base">{formatINR(call.stopLoss)}</div>
                       </div>
                     </div>
                   )}
@@ -1299,7 +1348,19 @@ export const TradeCallsView: React.FC<TradeCallsViewProps> = ({
             })}
           </div>
         )}
+        <p className="text-[11px] text-slate-500 pt-2 border-t border-slate-100">
+          Educational market calls from Admin Desk. Always maintain your Stop Loss and manage position size according to your risk.
+        </p>
       </section>
+
+      {roleView === 'client' && authSession && (
+        <ClientDownloadLinkBar
+          shareUrl={shareUrl}
+          selectedBlockName={selectedBlockObj?.name ?? null}
+          highlightInstall={false}
+          isDevPreview={isDevPreview}
+        />
+      )}
         </>
       )}
     </div>

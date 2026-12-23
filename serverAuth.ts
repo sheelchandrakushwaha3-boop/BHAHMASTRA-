@@ -2,7 +2,11 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { normalizeClientId, normalizeIndianPhone } from './src/utils/authLogic.ts';
+import {
+  maskMobileNumber,
+  normalizeClientId,
+  normalizeIndianPhone,
+} from './src/utils/authLogic.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,6 +16,9 @@ const CLIENTS_FILE = path.join(DATA_DIR, 'clients.json');
 const ADMIN_AUTH_FILE = path.join(DATA_DIR, 'admin-auth.json');
 
 const EPHEMERAL_SESSION_KEY = crypto.randomBytes(32);
+const OTP_TTL_MS = 5 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
 
 function getSessionSecret(): Buffer {
   const envSecret = process.env.SESSION_SECRET?.trim();
@@ -26,6 +33,7 @@ export interface StoredClientAccount {
   clientId: string;
   name: string;
   phone: string;
+  email?: string;
   active: boolean;
   allowedBlockIds: string[];
   createdAt: string;
@@ -37,8 +45,36 @@ export interface SessionPayload {
   clientId?: string;
   name: string;
   phone?: string;
+  email?: string;
   allowedBlockIds: string[];
   exp: number;
+}
+
+export interface PendingOtpView {
+  phone: string;
+  maskedPhone: string;
+  clientName: string;
+  clientId?: string;
+  otp: string;
+  delivery: 'sms' | 'whatsapp_admin';
+  deliveryNote?: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+interface StoredOtpChallenge {
+  phone: string;
+  requestedName: string;
+  requestedClientId?: string;
+  salt: string;
+  otpHash: string;
+  // Held strictly in server memory (TTL <= 5 min) only for Admin Desk WhatsApp delivery; never sent to unauthenticated callers
+  adminRelayOtp: string;
+  delivery: 'sms' | 'whatsapp_admin';
+  deliveryNote?: string;
+  attempts: number;
+  createdAtMs: number;
+  expiresAtMs: number;
 }
 
 interface StoredAdminCredential {
@@ -48,6 +84,22 @@ interface StoredAdminCredential {
 }
 
 const adminLoginFailures = new Map<string, number[]>();
+const otpChallenges = new Map<string, StoredOtpChallenge>();
+
+function hashOtp(phone: string, otp: string, salt: string): string {
+  return crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`${phone}:${salt}:${otp}`)
+    .digest('hex');
+}
+
+function purgeExpiredOtps(nowMs: number = Date.now()): void {
+  for (const [phone, challenge] of otpChallenges.entries()) {
+    if (challenge.expiresAtMs <= nowMs) {
+      otpChallenges.delete(phone);
+    }
+  }
+}
 
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {
@@ -233,6 +285,7 @@ export function verifySessionToken(
         ...parsed,
         name: client.name,
         phone: client.phone,
+        email: client.email,
         allowedBlockIds: client.allowedBlockIds,
       };
     }
@@ -247,19 +300,114 @@ export function extractBearerToken(authHeader: string | undefined): string | und
   return authHeader.slice(7).trim() || undefined;
 }
 
-export function authenticateClientDirect(params: {
-  name?: string;
+export function isSmsGatewayConfigured(): boolean {
+  const key = process.env.FAST2SMS_API_KEY?.trim();
+  return Boolean(key && key.length >= 10 && key !== 'MY_FAST2SMS_API_KEY');
+}
+
+async function sendOtpViaFast2Sms(
+  phone: string,
+  otp: string,
+): Promise<{ sent: boolean; note?: string }> {
+  const apiKey = process.env.FAST2SMS_API_KEY?.trim();
+  if (!apiKey || apiKey.length < 10 || apiKey === 'MY_FAST2SMS_API_KEY') {
+    return {
+      sent: false,
+      note: 'Automatic SMS not configured yet — send OTP via WhatsApp from Admin Desk.',
+    };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+      method: 'POST',
+      headers: {
+        authorization: apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        route: 'otp',
+        variables_values: otp,
+        numbers: phone,
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return {
+        sent: false,
+        note: `SMS gateway returned HTTP ${res.status} — send OTP via WhatsApp from Admin Desk.`,
+      };
+    }
+    const data = (await res.json().catch(() => null)) as { return?: boolean; message?: string[] | string } | null;
+    if (data?.return === true) {
+      return { sent: true };
+    }
+    const msg = Array.isArray(data?.message)
+      ? data.message[0]
+      : typeof data?.message === 'string'
+        ? data.message
+        : 'SMS delivery declined';
+    return {
+      sent: false,
+      note: `${msg} — send OTP via WhatsApp from Admin Desk.`,
+    };
+  } catch {
+    return {
+      sent: false,
+      note: 'SMS gateway unreachable — send OTP via WhatsApp from Admin Desk.',
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function toPendingOtpView(challenge: StoredOtpChallenge, clients: StoredClientAccount[]): PendingOtpView {
+  const matched = clients.find((c) => c.phone === challenge.phone);
+  return {
+    phone: challenge.phone,
+    maskedPhone: maskMobileNumber(challenge.phone),
+    clientName: matched?.name || challenge.requestedName || 'New Client',
+    clientId: matched?.clientId || challenge.requestedClientId,
+    otp: challenge.adminRelayOtp,
+    delivery: challenge.delivery,
+    deliveryNote: challenge.deliveryNote,
+    createdAt: new Date(challenge.createdAtMs).toISOString(),
+    expiresAt: new Date(challenge.expiresAtMs).toISOString(),
+  };
+}
+
+export function listPendingOtpRequests(clients: StoredClientAccount[]): PendingOtpView[] {
+  purgeExpiredOtps();
+  return [...otpChallenges.values()]
+    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .map((challenge) => toPendingOtpView(challenge, clients));
+}
+
+export function clearOtpStoreForTests(): void {
+  otpChallenges.clear();
+}
+
+export async function requestClientOtp(params: {
   phone: string;
+  name?: string;
   clientId?: string;
   clients: StoredClientAccount[];
-}): {
+  skipSmsForTest?: boolean;
+  fixedOtpForTest?: string;
+}): Promise<{
   ok: boolean;
   status?: number;
   error?: string;
-  client?: StoredClientAccount;
-  updatedClients?: StoredClientAccount[];
-  isNewClient?: boolean;
-} {
+  maskedPhone?: string;
+  delivery?: 'sms' | 'whatsapp_admin';
+  deliveryNote?: string;
+  expiresInSec?: number;
+  cooldownSec?: number;
+  adminPendingOtp?: PendingOtpView;
+}> {
+  purgeExpiredOtps();
+
   const normalizedPhone = normalizeIndianPhone(params.phone);
   if (!normalizedPhone) {
     return {
@@ -269,10 +417,177 @@ export function authenticateClientDirect(params: {
     };
   }
 
-  const trimmedName = (params.name ?? '').trim().slice(0, 60);
   const rawCid = (params.clientId ?? '').trim();
   const cid = rawCid ? normalizeClientId(rawCid) : '';
+
+  if (cid) {
+    const existingByCid = params.clients.find((c) => c.clientId === cid);
+    if (!existingByCid) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Client ID not found. Leave Client ID blank to login with Mobile Number.',
+      };
+    }
+    if (existingByCid.phone !== normalizedPhone) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'This mobile number does not match that Client ID.',
+      };
+    }
+    if (!existingByCid.active) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'This client account is currently blocked. Contact Admin.',
+      };
+    }
+  } else {
+    const existingByPhone = params.clients.find((c) => c.phone === normalizedPhone);
+    if (existingByPhone && !existingByPhone.active) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'This mobile number is currently blocked. Contact Admin.',
+      };
+    }
+  }
+
+  const nowMs = Date.now();
+  const existingChallenge = otpChallenges.get(normalizedPhone);
+  if (existingChallenge && nowMs - existingChallenge.createdAtMs < OTP_RESEND_COOLDOWN_MS) {
+    const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - (nowMs - existingChallenge.createdAtMs)) / 1000);
+    return {
+      ok: false,
+      status: 429,
+      error: `Please wait ${waitSec}s before requesting another OTP.`,
+    };
+  }
+
+  const otp =
+    params.fixedOtpForTest && /^\d{6}$/.test(params.fixedOtpForTest)
+      ? params.fixedOtpForTest
+      : String(crypto.randomInt(100000, 1000000));
+
+  const smsResult = params.skipSmsForTest
+    ? { sent: false, note: 'Admin Desk WhatsApp OTP ready.' }
+    : await sendOtpViaFast2Sms(normalizedPhone, otp);
+
+  const delivery: 'sms' | 'whatsapp_admin' = smsResult.sent ? 'sms' : 'whatsapp_admin';
+  const trimmedName = (params.name ?? '').trim().slice(0, 60);
+  const salt = crypto.randomBytes(16).toString('hex');
+  const challenge: StoredOtpChallenge = {
+    phone: normalizedPhone,
+    requestedName: trimmedName,
+    requestedClientId: cid || undefined,
+    salt,
+    otpHash: hashOtp(normalizedPhone, otp, salt),
+    adminRelayOtp: otp,
+    delivery,
+    deliveryNote: smsResult.note,
+    attempts: 0,
+    createdAtMs: nowMs,
+    expiresAtMs: nowMs + OTP_TTL_MS,
+  };
+
+  otpChallenges.set(normalizedPhone, challenge);
+
+  return {
+    ok: true,
+    maskedPhone: maskMobileNumber(normalizedPhone),
+    delivery,
+    deliveryNote: smsResult.note,
+    expiresInSec: Math.round(OTP_TTL_MS / 1000),
+    cooldownSec: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
+    adminPendingOtp: toPendingOtpView(challenge, params.clients),
+  };
+}
+
+export function verifyClientOtpAndLogin(params: {
+  phone: string;
+  otp: string;
+  name?: string;
+  clientId?: string;
+  clients: StoredClientAccount[];
+}): {
+  ok: boolean;
+  status?: number;
+  error?: string;
+  client?: StoredClientAccount;
+  updatedClients?: StoredClientAccount[];
+  isNewClient?: boolean;
+  verifiedPhone?: string;
+} {
+  purgeExpiredOtps();
+
+  const normalizedPhone = normalizeIndianPhone(params.phone);
+  if (!normalizedPhone) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Enter a valid 10-digit Indian mobile number.',
+    };
+  }
+
+  const cleanedOtp = params.otp.replace(/\D/g, '');
+  if (!/^\d{6}$/.test(cleanedOtp)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Enter the 6-digit OTP code.',
+    };
+  }
+
+  const challenge = otpChallenges.get(normalizedPhone);
+  if (!challenge) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'No active OTP found or OTP expired. Tap "Send OTP" to request a new code.',
+    };
+  }
+
+  if (challenge.attempts >= OTP_MAX_ATTEMPTS) {
+    otpChallenges.delete(normalizedPhone);
+    return {
+      ok: false,
+      status: 429,
+      error: 'Too many wrong OTP attempts. Request a fresh OTP.',
+    };
+  }
+
+  const expectedHashBuf = Buffer.from(challenge.otpHash, 'hex');
+  const providedHashBuf = Buffer.from(hashOtp(normalizedPhone, cleanedOtp, challenge.salt), 'hex');
+  const matched =
+    expectedHashBuf.length === providedHashBuf.length &&
+    crypto.timingSafeEqual(expectedHashBuf, providedHashBuf);
+
+  if (!matched) {
+    challenge.attempts += 1;
+    const remaining = Math.max(0, OTP_MAX_ATTEMPTS - challenge.attempts);
+    if (remaining === 0) {
+      otpChallenges.delete(normalizedPhone);
+      return {
+        ok: false,
+        status: 401,
+        error: 'Wrong OTP entered too many times. Please request a new OTP.',
+      };
+    }
+    return {
+      ok: false,
+      status: 401,
+      error: `Incorrect OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} left.`,
+    };
+  }
+
+  // Consume OTP immediately after successful verification
+  otpChallenges.delete(normalizedPhone);
+
   const nowIso = new Date().toISOString();
+  const preferredName = (params.name ?? '').trim().slice(0, 60) || challenge.requestedName;
+  const rawCid = (params.clientId ?? '').trim() || challenge.requestedClientId || '';
+  const cid = rawCid ? normalizeClientId(rawCid) : '';
 
   if (cid) {
     const idx = params.clients.findIndex((c) => c.clientId === cid);
@@ -280,7 +595,7 @@ export function authenticateClientDirect(params: {
       return {
         ok: false,
         status: 400,
-        error: 'Client ID not found. Leave Client ID blank to login with Name & Mobile Number.',
+        error: 'Client ID not found.',
       };
     }
     const existing = params.clients[idx];
@@ -300,7 +615,10 @@ export function authenticateClientDirect(params: {
     }
     const updatedClient: StoredClientAccount = {
       ...existing,
-      name: trimmedName.length >= 2 ? trimmedName : existing.name,
+      name:
+        preferredName.length >= 2 && existing.name === 'Brahmastra Client'
+          ? preferredName
+          : existing.name,
       lastLoginAt: nowIso,
     };
     const nextList = [...params.clients];
@@ -310,6 +628,7 @@ export function authenticateClientDirect(params: {
       client: updatedClient,
       updatedClients: nextList,
       isNewClient: false,
+      verifiedPhone: normalizedPhone,
     };
   }
 
@@ -325,7 +644,10 @@ export function authenticateClientDirect(params: {
     }
     const updatedClient: StoredClientAccount = {
       ...existing,
-      name: trimmedName.length >= 2 ? trimmedName : existing.name,
+      name:
+        preferredName.length >= 2 && existing.name === 'Brahmastra Client'
+          ? preferredName
+          : existing.name,
       lastLoginAt: nowIso,
     };
     const nextList = [...params.clients];
@@ -335,21 +657,17 @@ export function authenticateClientDirect(params: {
       client: updatedClient,
       updatedClients: nextList,
       isNewClient: false,
+      verifiedPhone: normalizedPhone,
     };
   }
 
-  if (trimmedName.length < 2) {
-    return {
-      ok: false,
-      status: 400,
-      error: 'Enter your name (at least 2 characters) and mobile number to login.',
-    };
-  }
+  const resolvedName =
+    preferredName.length >= 2 ? preferredName : `Client ${normalizedPhone.slice(-4)}`;
 
   const newClient: StoredClientAccount = {
     id: crypto.randomUUID(),
     clientId: generateNextClientId(params.clients),
-    name: trimmedName,
+    name: resolvedName,
     phone: normalizedPhone,
     active: true,
     allowedBlockIds: ['all'],
@@ -362,5 +680,6 @@ export function authenticateClientDirect(params: {
     client: newClient,
     updatedClients: [newClient, ...params.clients],
     isNewClient: true,
+    verifiedPhone: normalizedPhone,
   };
 }

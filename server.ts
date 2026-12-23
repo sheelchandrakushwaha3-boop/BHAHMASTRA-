@@ -7,20 +7,23 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { getCachedMarketSnapshot, getLiveMarketSnapshot } from './serverMarketFeed.ts';
 import {
-  authenticateClientDirect,
   createSessionToken,
   extractBearerToken,
   generateNextClientId,
   getAdminAuthStatus,
+  isSmsGatewayConfigured,
+  listPendingOtpRequests,
   loadClientsStore,
+  requestClientOtp,
   saveClientsStore,
   setupInitialAdminPasscode,
   verifyAdminPasscode,
+  verifyClientOtpAndLogin,
   verifySessionToken,
   type SessionPayload,
   type StoredClientAccount,
 } from './serverAuth.ts';
-import { normalizeClientId, normalizeIndianPhone } from './src/utils/authLogic.ts';
+import { normalizeClientId, normalizeEmail, normalizeIndianPhone } from './src/utils/authLogic.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -412,6 +415,7 @@ app.get('/api/auth/session', (req, res) => {
       clientId: session.clientId,
       name: session.name,
       phone: session.phone,
+      email: session.email,
       allowedBlockIds: session.allowedBlockIds,
     },
   });
@@ -474,26 +478,88 @@ app.post('/api/auth/admin/login', (req, res) => {
   });
 });
 
-app.post('/api/auth/client/login', (req, res) => {
+const otpRequestRateByIp = new Map<string, number[]>();
+
+app.get('/api/auth/otp/status', (_req, res) => {
+  res.json({ smsConfigured: isSmsGatewayConfigured() });
+});
+
+app.get('/api/auth/admin/pending-otps', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({
+    smsConfigured: isSmsGatewayConfigured(),
+    pendingOtps: listPendingOtpRequests(clientsStore),
+  });
+});
+
+app.post('/api/auth/client/request-otp', async (req, res) => {
+  const rateKey = req.ip || 'unknown';
+  const now = Date.now();
+  const recentIpHits = (otpRequestRateByIp.get(rateKey) ?? []).filter((t) => now - t < 15 * 60 * 1000);
+  if (recentIpHits.length >= 25) {
+    res.status(429).json({ error: 'Too many OTP requests from this device. Please wait a few minutes.' });
+    return;
+  }
+
   const body = req.body as {
     name?: string;
     phone?: string;
     clientId?: string;
   };
-  const result = authenticateClientDirect({
+  const result = await requestClientOtp({
     name: typeof body.name === 'string' ? body.name : undefined,
     phone: typeof body.phone === 'string' ? body.phone : '',
     clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
     clients: clientsStore,
   });
 
+  if (!result.ok) {
+    res.status(result.status ?? 400).json({ error: result.error ?? 'Could not send OTP.' });
+    return;
+  }
+
+  otpRequestRateByIp.set(rateKey, [...recentIpHits, now]);
+
+  if (result.adminPendingOtp) {
+    broadcastSseEvent('otp:requested', result.adminPendingOtp, { adminOnly: true });
+  }
+
+  // Never include the OTP code in the unauthenticated client response
+  res.json({
+    ok: true,
+    maskedPhone: result.maskedPhone,
+    delivery: result.delivery,
+    deliveryNote: result.deliveryNote,
+    expiresInSec: result.expiresInSec,
+    cooldownSec: result.cooldownSec,
+  });
+});
+
+app.post('/api/auth/client/verify-otp', (req, res) => {
+  const body = req.body as {
+    name?: string;
+    phone?: string;
+    otp?: string;
+    clientId?: string;
+  };
+  const result = verifyClientOtpAndLogin({
+    name: typeof body.name === 'string' ? body.name : undefined,
+    phone: typeof body.phone === 'string' ? body.phone : '',
+    otp: typeof body.otp === 'string' ? body.otp : '',
+    clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
+    clients: clientsStore,
+  });
+
   if (!result.ok || !result.client || !result.updatedClients) {
-    res.status(result.status ?? 400).json({ error: result.error ?? 'Client login failed.' });
+    res.status(result.status ?? 400).json({ error: result.error ?? 'OTP verification failed.' });
     return;
   }
 
   clientsStore = result.updatedClients;
   saveClientsStore(clientsStore);
+  if (result.verifiedPhone) {
+    broadcastSseEvent('otp:cleared', { phone: result.verifiedPhone }, { adminOnly: true });
+  }
   if (result.isNewClient) {
     broadcastSseEvent('client:created', result.client, { adminOnly: true });
   }
@@ -503,6 +569,7 @@ app.post('/api/auth/client/login', (req, res) => {
     clientId: result.client.clientId,
     name: result.client.name,
     phone: result.client.phone,
+    email: result.client.email,
     allowedBlockIds: result.client.allowedBlockIds,
   });
 
@@ -514,6 +581,7 @@ app.post('/api/auth/client/login', (req, res) => {
       clientId: result.client.clientId,
       name: result.client.name,
       phone: result.client.phone,
+      email: result.client.email,
       allowedBlockIds: result.client.allowedBlockIds,
     },
   });
@@ -532,17 +600,26 @@ app.post('/api/clients', (req, res) => {
   const body = req.body as {
     name?: string;
     phone?: string;
+    email?: string;
     clientId?: string;
     allowedBlockIds?: string[];
   };
   const name = typeof body.name === 'string' ? body.name.trim().slice(0, 60) : '';
   const phone = normalizeIndianPhone(typeof body.phone === 'string' ? body.phone : '');
+  const email =
+    typeof body.email === 'string' && body.email.trim()
+      ? normalizeEmail(body.email)
+      : undefined;
   if (name.length < 2) {
     res.status(400).json({ error: 'Enter client name (at least 2 characters).' });
     return;
   }
   if (!phone) {
     res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number.' });
+    return;
+  }
+  if (typeof body.email === 'string' && body.email.trim() && !email) {
+    res.status(400).json({ error: 'Enter a valid Email ID.' });
     return;
   }
   if (clientsStore.some((c) => c.phone === phone)) {
@@ -572,6 +649,7 @@ app.post('/api/clients', (req, res) => {
     clientId,
     name,
     phone,
+    email: email ?? undefined,
     active: true,
     allowedBlockIds,
     createdAt: new Date().toISOString(),

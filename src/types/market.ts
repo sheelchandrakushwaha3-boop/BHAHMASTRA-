@@ -241,6 +241,7 @@ export interface ClientAccount {
   clientId: string;
   name: string;
   phone: string;
+  email?: string;
   active: boolean;
   allowedBlockIds: string[];
   createdAt: string;
@@ -253,6 +254,18 @@ export interface AuthSession {
   clientId?: string;
   name: string;
   phone?: string;
+  email?: string;
   allowedBlockIds: string[];
 }
 
+export interface PendingOtpRequest {
+  phone: string;
+  maskedPhone: string;
+  clientName: string;
+  clientId?: string;
+  otp: string;
+  delivery: 'sms' | 'whatsapp_admin';
+  deliveryNote?: string;
+  createdAt: string;
+  expiresAt: string;
+}

@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildClientInviteLink,
+  deriveNameFromEmail,
   maskMobileNumber,
   normalizeClientId,
+  normalizeEmail,
   normalizeIndianPhone,
 } from './authLogic.ts';
 
@@ -20,6 +22,12 @@ test('normalizeIndianPhone handles +91, 0091, +91 0, leading 0, spaces, and reje
 test('normalizeClientId cleans and uppercases client IDs safely', () => {
   assert.equal(normalizeClientId(' brh-1001 '), 'BRH-1001');
   assert.equal(normalizeClientId('brh$1002!'), 'BRH1002');
+});
+
+test('normalizeEmail and deriveNameFromEmail validate and format email IDs', () => {
+  assert.equal(normalizeEmail(' Test.User@Gmail.com '), 'test.user@gmail.com');
+  assert.equal(normalizeEmail('invalid-email'), null);
+  assert.equal(deriveNameFromEmail('rahul.sharma@gmail.com'), 'Rahul Sharma');
 });
 
 test('maskMobileNumber hides middle digits of valid Indian numbers', () => {
